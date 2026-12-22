@@ -169,7 +169,7 @@ func (d *deadline) Write(p []byte) (int, error)         { return len(p), nil }
 func TestLateAnswer(t *testing.T) {
 	limit(t, time.Minute, 4*time.Minute)
 	d := &deadline{}
-	c := &stallConn{Conn: d}
+	c := watch(d)
 	c.Read(nil)
 	for sent, want := range []float64{1, 2, 3, 4, 4} { // minutes, by the MiB sent
 		if sent > 0 {

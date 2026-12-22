@@ -173,7 +173,8 @@ func parse(flags *flag.FlagSet, args []string) (rest []string, err error) {
 // visible when the output is redirected.
 func prompt(ctx context.Context, question string, secret bool) (string, error) {
 	fmt.Fprint(stderr, question)
-	read := func() ([]byte, error) { return stdin.ReadBytes('\n') }
+	in := stdin // the read may outlive this call
+	read := func() ([]byte, error) { return in.ReadBytes('\n') }
 	if fd := int(os.Stdin.Fd()); secret && term.IsTerminal(fd) {
 		state, err := term.GetState(fd)
 		if err != nil {

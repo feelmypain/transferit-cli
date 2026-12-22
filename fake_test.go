@@ -134,6 +134,7 @@ func start(t *testing.T, line ...net.Listener) *fake {
 	t.Cleanup(func() {
 		s.CloseClientConnections() // some requests may be stuck
 		s.Close()
+		httpClient.CloseIdleConnections()
 		if len(s.problems) > 0 {
 			t.Errorf("no correct client does this: %q", s.problems)
 		}
@@ -169,7 +170,7 @@ func (m memory) dial(_ context.Context, _, server string) (net.Conn, error) {
 	}
 	near, far := net.Pipe()
 	m.conns <- far
-	return &stallConn{Conn: near}, nil
+	return watch(near), nil
 }
 
 // virtual runs a test with the real time limits, on a clock that moves only while everybody

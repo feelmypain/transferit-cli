@@ -173,21 +173,26 @@ func retry(ctx context.Context, limit time.Duration, moved *atomic.Int64, op fun
 // however long the whole request takes. Slow links are fine, dead ones are not.
 type stallConn struct {
 	net.Conn
-	due atomic.Int64 // the answer is not late before this time, in Unix nanoseconds
+	stall, most time.Duration // the limits when it began: it may outlive the run that needs it
+	due         atomic.Int64  // the answer is not late before this time, in Unix nanoseconds
+}
+
+func watch(conn net.Conn) *stallConn {
+	return &stallConn{Conn: conn, stall: stallTimeout, most: patience}
 }
 
 func (c *stallConn) Read(p []byte) (int, error) {
-	c.SetReadDeadline(time.Unix(0, max(c.due.Load(), time.Now().Add(stallTimeout).UnixNano())))
+	c.SetReadDeadline(time.Unix(0, max(c.due.Load(), time.Now().Add(c.stall).UnixNano())))
 	return c.Conn.Read(p)
 }
 
-// Write allows more time for the answer the more it sends, up to patience, because on a
+// Write allows more time for the answer the more it sends, up to a limit, because on a
 // slow line most of that may still wait in some buffer on the way.
 func (c *stallConn) Write(p []byte) (int, error) {
 	now := time.Now()
-	late := now.Add(stallTimeout)
-	due := max(c.due.Load(), late.UnixNano()) + int64(len(p))*int64(stallTimeout)>>20
-	c.due.Store(min(due, now.Add(patience).UnixNano()))
+	late := now.Add(c.stall)
+	due := max(c.due.Load(), late.UnixNano()) + int64(len(p))*int64(c.stall)>>20
+	c.due.Store(min(due, now.Add(c.most).UnixNano()))
 	c.SetReadDeadline(time.Unix(0, c.due.Load()))
 	c.SetWriteDeadline(late)
 	return c.Conn.Write(p)
@@ -201,7 +206,7 @@ var httpClient = &http.Client{
 			if err != nil {
 				return nil, err
 			}
-			return &stallConn{Conn: conn}, nil
+			return watch(conn), nil
 		},
 		TLSHandshakeTimeout: connectTimeout,
 		MaxConnsPerHost:     connections,
