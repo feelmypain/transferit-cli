@@ -1,811 +1,576 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"math"
+	"math/rand/v2"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
-	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
-
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
 )
 
 func runDownload(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("download", flag.ContinueOnError)
-	password := fs.String("password", "", "transfer password")
-	outDir := fs.String("out", ".", "output directory")
-	if err := fs.Parse(reorderFlagsFirst(fs, args)); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return errors.New("download requires exactly one transfer.it URL")
-	}
-
-	xh, err := parseTransferHandle(fs.Arg(0))
+	flags := flag.NewFlagSet("download", flag.ContinueOnError)
+	password := flags.String("password", "", "")
+	out := flags.String("out", ".", "")
+	args, err := parse(flags, args)
 	if err != nil {
 		return err
 	}
-
-	pwToken := ""
-	info, err := getTransferInfo(ctx, xh)
+	if len(args) != 1 {
+		return errors.New("download takes exactly one transfer.it link")
+	}
+	plain, _ := url.PathUnescape(args[0]) // empty if a % in it means something else
+	link := linkPattern.FindStringSubmatch(cmp.Or(plain, args[0]))
+	if link == nil {
+		return fmt.Errorf("not a transfer.it link: %q", args[0])
+	}
+	api, nodes, err := list(ctx, link[1], *password)
 	if err != nil {
 		return err
 	}
-	if info.Password != 0 {
-		pass := strings.TrimSpace(*password)
-		if pass == "" {
-			entered, err := promptSecret(ctx, "Password: ")
-			if err != nil {
-				return fmt.Errorf("password required: %w", err)
-			}
-			pass = strings.TrimSpace(entered)
+	folders, files := plan(nodes)
+	var info struct{ T, Z string }
+	dir, err := filepath.Abs(*out)
+	switch {
+	case err != nil:
+		return err
+	case len(folders)+len(files) == 0:
+		return errors.New("the transfer is empty")
+	case len(folders) > 0 || len(files) > 1: // they get a folder of their own
+		if err := api.do(ctx, map[string]any{"a": "xi", "xh": link[1]}, &info); err != nil {
+			return err
 		}
-		pwToken, err = deriveTransferPassword(xh, pass)
+		title, err := decode64(info.T)
 		if err != nil {
-			return err
+			title = []byte(info.T) // some other program stored it as it is
 		}
-		if err := validateTransferPassword(ctx, xh, pwToken); err != nil {
-			return err
+		dir = filepath.Join(dir, safeName(cmp.Or(string(title), link[1]), maxName))
+		if st, err := os.Lstat(dir); err == nil && !st.IsDir() { // a link could lead anywhere
+			return fmt.Errorf("%s is in the way and is not a folder", dir)
 		}
 	}
-
-	nodes, err := fetchNodes(ctx, xh, pwToken)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	files := make([]transferNode, 0)
-	folders := make([]transferNode, 0)
-	hasChildFolder := false
-	for _, n := range nodes {
-		if n.T == 0 {
+	defer root.Close()
+	d := &download{api: api, root: root}
+	return d.run(ctx, folders, files, info.Z)
+}
+
+// node is a file or folder in a transfer.
+type node struct {
+	Handle string `json:"h"`
+	Parent string `json:"p"`
+	Kind   int    `json:"t"` // 0 is a file
+	Attrs  string `json:"a"`
+	Key    string `json:"k"`
+	Size   int64  `json:"s"`
+
+	path   string       // where it goes, with forward slashes
+	at     int64        // where it begins in the zip file of the transfer
+	server string       // who has the contents, as far as anybody has asked
+	asked  time.Time    // when it had its turn to ask for them last
+	before int          // files of the same server that have their turn earlier in this round
+	macs   [][]byte     // of the parts that an earlier turn has left in the .part file
+	wrong  time.Time    // when the file that is here was changed last, if it has other contents
+	again  bool         // it has been downloaded a second time, because it was damaged
+	shown  atomic.Int64 // bytes of it that the progress line counts
+	err    error        // why it is not here yet
+	done   bool         // it is here, or there is no hope for it
+}
+
+// list fetches the contents of a transfer. Only if that takes a password, it uses the one
+// given or asks for it.
+func list(ctx context.Context, xh, password string) (*client, []node, error) {
+	query := "&x=" + xh
+	for tried := false; ; tried = true {
+		api := newClient(ctx, transferAPI, query, 4)
+		var answer struct{ F []node }
+		err := api.do(ctx, map[string]any{"a": "f", "c": 1, "r": 1}, &answer)
+		switch {
+		case codeOf(err) == codeNotFound:
+			return nil, nil, errors.New("there is no such transfer: the link is wrong or expired, or the upload is not finished")
+		case codeOf(err) != codePassword:
+			return api, answer.F, err
+		case tried:
+			return nil, nil, errors.New("invalid transfer password")
+		case strings.TrimSpace(password) == "":
+			if password, err = prompt(ctx, "Password: ", true); err != nil {
+				return nil, nil, fmt.Errorf("this transfer needs a password: %w", err)
+			}
+		}
+		token, err := passwordToken(xh, password)
+		if err != nil {
+			return nil, nil, err
+		}
+		query += "&pw=" + token
+	}
+}
+
+const maxPath = 1 << 12 // no real path is that long, but a hostile listing could go on
+
+// plan gives every node a local path. It returns the folders, parents first, and the
+// files. A file whose folder is missing from the listing goes to the top.
+func plan(nodes []node) (folders, files []*node) {
+	inside := map[string][]*node{} // folders, by the handle of their parent
+	for i := range nodes {
+		n := &nodes[i]
+		n.path = cmp.Or(openName(n.Attrs, n.Key), n.Handle)
+		if n.Kind == 0 {
 			files = append(files, n)
-		} else if n.T == 1 {
-			folders = append(folders, n)
-			if n.P != "" {
-				hasChildFolder = true
+		} else {
+			inside[n.Parent] = append(inside[n.Parent], n)
+		}
+	}
+	local := newNames()
+	place := map[string]string{} // the path of each folder, by its handle
+	var enter func(parent string)
+	enter = func(parent string) {
+		for _, n := range inside[parent] {
+			if _, seen := place[n.Handle]; !seen && len(place[parent]) < maxPath {
+				n.path = path.Join(place[parent], safeName(n.path, maxName))
+				place[n.Handle] = n.path
+				local.taken[local.key(n.path)] = true
+				folders = append(folders, n)
+				enter(n.Handle)
 			}
 		}
 	}
-	if len(files) == 0 && !hasChildFolder {
-		return errors.New("transfer contains no downloadable files or folders")
+	for _, n := range inside[""] { // the transfer itself
+		enter(n.Handle)
 	}
+	for _, n := range files {
+		wanted := path.Join(place[n.Parent], safeName(n.path, maxName-len(".part")))
+		if n.path = local.claim(wanted); n.path != wanted {
+			screen.say("Renaming %s to %s to avoid a local name collision", wanted, path.Base(n.path))
+		}
+	}
+	return folders, files
+}
 
-	outputRoot, err := filepath.Abs(*outDir)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(outputRoot, 0755); err != nil {
-		return err
-	}
-	outputRoot, err = filepath.EvalSymlinks(outputRoot)
-	if err != nil {
-		return err
-	}
-	baseDir := outputRoot
-	if len(files) > 1 || hasChildFolder {
-		title := decodeMaybeBase64(info.Title)
-		if title == "" {
-			title = xh
-		}
-		baseDir, err = resolveDownloadPath(outputRoot, safeName(title))
-		if err != nil {
-			return err
-		}
-	}
+type download struct {
+	api     *client
+	root    *os.Root                // nothing gets written outside, whatever the names say
+	stop    context.CancelCauseFunc // for failures that the next file would meet too
+	failed  atomic.Int64
+	arrived atomic.Int64 // when something came last, or was found here, in Unix nanoseconds
+	mute    sync.Map     // why the servers that have failed get no more requests in this round
+}
 
-	reserver := newPathReserver()
-	folderPaths := make([]string, 0, len(folders))
-	for _, folder := range folders {
-		if folder.P == "" || folder.Path == "" {
-			continue
-		}
-		dst, err := resolveDownloadPath(baseDir, folder.Path)
-		if err != nil {
-			return fmt.Errorf("invalid folder path %q: %w", folder.Path, err)
-		}
-		if err := reserver.reserveFolder(dst, "folder "+folder.Path); err != nil {
-			return err
-		}
-		folderPaths = append(folderPaths, dst)
-	}
+// quiet returns for how long nothing has arrived.
+func (d *download) quiet() time.Duration { return time.Since(time.Unix(0, d.arrived.Load())) }
 
-	type fileDownload struct {
-		node transferNode
-		dst  string
-	}
-	downloads := make([]fileDownload, 0, len(files))
-	for _, file := range files {
-		rel := file.Path
-		if rel == "" {
-			rel = file.Name
-		}
-		dst, err := resolveDownloadPath(baseDir, rel)
-		if err != nil {
-			return fmt.Errorf("invalid file path %q: %w", rel, err)
-		}
-		reserved, err := reserver.reserveFile(dst, "file "+rel)
-		if err != nil {
-			return err
-		}
-		if reserved != dst {
-			fmt.Printf("Renaming %s to %s to avoid a local name collision\n", rel, filepath.Base(reserved))
-		}
-		downloads = append(downloads, fileDownload{node: file, dst: reserved})
-	}
-
-	if err := rejectSymlinkComponents(outputRoot, baseDir); err != nil {
-		return err
-	}
-	for _, dst := range folderPaths {
-		if err := rejectSymlinkComponents(outputRoot, dst); err != nil {
-			return err
+// run downloads everything. A file that fails does not keep the others from arriving.
+func (d *download) run(ctx context.Context, folders, files []*node, zip string) error {
+	ctx, d.stop = context.WithCancelCause(ctx)
+	defer d.stop(nil)
+	total, items := int64(0), len(folders)+len(files)
+	for _, n := range folders {
+		if ctx.Err() == nil {
+			d.report(ctx, n, d.root.MkdirAll(n.path, 0o755))
 		}
 	}
-	for _, download := range downloads {
-		if err := rejectSymlinkComponents(outputRoot, download.dst); err != nil {
-			return err
+	for _, n := range files {
+		total += n.Size
+	}
+	screen.begin(total)
+	d.arrived.Store(time.Now().UnixNano())
+	files = d.unzip(ctx, zip, files)
+	share := func(i int) int {
+		switch {
+		case files[i].server == ".": // it probably takes no more than a question to the API
+			return filesAtOnce / connections / 4
+		case d.quiet() > patience/30: // big files that hang must not hold up the others, and too many requests help nobody
+			return filesAtOnce / connections
 		}
+		return weight(files[i].Size)
 	}
-	outputHandle, err := os.OpenRoot(outputRoot)
-	if err != nil {
-		return err
-	}
-	defer outputHandle.Close()
-	baseRel, err := filepath.Rel(outputRoot, baseDir)
-	if err != nil {
-		return err
-	}
-	if err := outputHandle.MkdirAll(baseRel, 0755); err != nil {
-		return err
-	}
-	downloadRoot, err := outputHandle.OpenRoot(baseRel)
-	if err != nil {
-		return err
-	}
-	defer downloadRoot.Close()
-	for _, dst := range folderPaths {
-		rel, err := filepath.Rel(baseDir, dst)
-		if err != nil {
-			return err
+	// A file that has to wait lets the others go first. Whatever is left then gets another turn,
+	// until nothing has arrived for some time.
+	err := retry(ctx, patience, &gained, func() (bool, error) {
+		began, before := time.Now(), gained.Load()
+		err := each(ctx, len(files), filesAtOnce, share, func(ctx context.Context, i int) error {
+			n := files[i]
+			if why, mute := d.mute.Load(n.server); mute {
+				n.err = why.(error)
+			} else if min(time.Since(began), d.quiet()) > patience/3 { // it will be among the first in the next round
+				n.err = cmp.Or(n.err, error(remoteError{errSilent, true}))
+			} else if n.err = d.file(ctx, n, nil); !temporary(n.err) {
+				n.done = true
+				d.report(ctx, n, n.err)
+			}
+			return nil
+		})
+		files = slices.DeleteFunc(files, func(n *node) bool { return n.done })
+		if err != nil || len(files) == 0 {
+			return false, err
 		}
-		if err := downloadRoot.MkdirAll(rel, 0755); err != nil {
-			return err
-		}
+		d.mute.Clear()
+		queue(files)
+		return gained.Load() > before, remoteError{files[0].err, true}
+	})
+	if err != nil && ctx.Err() != nil {
+		return fmt.Errorf("%w; run the same command again to continue", err)
 	}
-	for _, download := range downloads {
-		rel, err := filepath.Rel(baseDir, download.dst)
-		if err != nil {
-			return err
-		}
-		if err := downloadNode(ctx, downloadRoot, xh, pwToken, download.node, rel, download.dst); err != nil {
-			return err
-		}
+	for _, n := range files {
+		d.report(ctx, n, n.err)
+	}
+	if failed := d.failed.Load(); failed > 0 {
+		return fmt.Errorf("%d of %d items failed; run the same command again to retry them", failed, items)
 	}
 	return nil
 }
 
-func parseTransferHandle(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if u, err := url.Parse(raw); err == nil && u.Host != "" {
-		host := strings.ToLower(u.Hostname())
-		if host != "transfer.it" && host != "www.transfer.it" {
-			return "", fmt.Errorf("unsupported transfer host %q", u.Host)
-		}
-		if handle := transferHandleFromPath(u.Path); handle != "" {
-			return handle, nil
+// queue puts files in order for the next round. Whoever had a turn longest ago comes first,
+// and chance decides if nobody had one, because files that hang may be neighbours. But the
+// servers take turns as well: one file is enough to find out that a server is dead.
+func queue(files []*node) {
+	rand.Shuffle(len(files), func(i, j int) { files[i], files[j] = files[j], files[i] })
+	slices.SortStableFunc(files, func(a, b *node) int { return a.asked.Compare(b.asked) })
+	count := map[string]int{}
+	for _, n := range files {
+		if n.before = count[n.server]; len(n.server) > 1 { // it is known
+			count[n.server]++
 		}
 	}
-	if m := linkRE.FindStringSubmatch(raw); len(m) == 2 {
-		return m[1], nil
-	}
-	return "", fmt.Errorf("could not parse transfer handle from %q", raw)
+	slices.SortStableFunc(files, func(a, b *node) int { return a.before - b.before })
 }
 
-func transferHandleFromPath(path string) string {
-	parts := strings.Split(strings.Trim(path, "/"), "/")
-	for i := 0; i+1 < len(parts); i++ {
-		if parts[i] == "t" && parts[i+1] != "" {
-			return parts[i+1]
-		}
+func (d *download) report(ctx context.Context, n *node, err error) {
+	if err != nil && ctx.Err() == nil {
+		d.failed.Add(1)
+		screen.warn("Failed: %s: %v", n.path, reason(err))
 	}
-	return ""
 }
 
-func getTransferInfo(ctx context.Context, xh string) (transferInfo, error) {
-	var out []transferInfo
-	err := (&apiClient{base: transferAPI}).call(ctx, []map[string]any{{"a": "xi", "xh": xh}}, nil, &out)
-	if err != nil {
-		return transferInfo{}, err
-	}
-	if len(out) != 1 {
-		return transferInfo{}, errors.New("unexpected xi response")
-	}
-	return out[0], nil
-}
+var (
+	errCorrupt = errors.New("the contents do not match the checksum")
+	errSilent  = errors.New("the server does not answer")
+)
 
-func validateTransferPassword(ctx context.Context, xh, token string) error {
-	var out []json.RawMessage
-	err := (&apiClient{base: transferAPI}).call(ctx, []map[string]any{{"a": "xv", "xh": xh, "pw": token}}, nil, &out)
-	if err != nil {
-		var apiErr apiError
-		if errors.As(err, &apiErr) && apiErr.Code == -14 {
-			return errors.New("invalid transfer password")
-		}
-		return err
+// file downloads one file, unless data has its contents already. How far it got is the
+// size of the .part file and nothing else, so an interrupted download can go on any time.
+func (d *download) file(ctx context.Context, n *node, data []byte) error {
+	packed, _ := decode64(n.Key)
+	key, err := unpack(packed)
+	if err != nil || n.Size < 0 || n.Size > 1<<43 {
+		return errors.New("its entry in the listing is damaged")
 	}
-	if len(out) != 1 || string(out[0]) != "1" {
-		return errors.New("invalid transfer password")
-	}
-	return nil
-}
+	c := &contents{download: d, node: n, data: data, key: key, packed: packed, cuts: split(n.Size)}
+	c.macs = make([][]byte, len(c.cuts)-1)
+	shown, note := filepath.Join(d.root.Name(), n.path), ""
 
-func fetchNodes(ctx context.Context, xh, pwToken string) ([]transferNode, error) {
-	q := url.Values{"x": {xh}}
-	if pwToken != "" {
-		q.Set("pw", pwToken)
-	}
-	var out []struct {
-		F []transferNode `json:"f"`
-	}
-	if err := (&apiClient{base: transferAPI}).call(ctx, []map[string]any{{"a": "f", "c": 1, "r": 1}}, q, &out); err != nil {
-		return nil, err
-	}
-	if len(out) != 1 {
-		return nil, errors.New("unexpected f response")
-	}
-	nodes := out[0].F
-	byHandle := make(map[string]*transferNode, len(nodes))
-	for i := range nodes {
-		if nodes[i].H == "" {
-			return nil, fmt.Errorf("node %d has an empty handle", i)
+	if f, err := d.openFile(n.path, os.O_RDONLY); err == nil {
+		err = errCorrupt
+		if st, statErr := f.Stat(); statErr == nil && st.Size() == n.Size && !st.ModTime().Equal(n.wrong) {
+			n.wrong = st.ModTime() // if it is right, nobody will ask
+			c.show(0)
+			if err = c.complete(ctx, f); err != nil {
+				clear(c.macs)
+				c.show(0)
+			}
 		}
-		if _, exists := byHandle[nodes[i].H]; exists {
-			return nil, fmt.Errorf("duplicate node handle %q", nodes[i].H)
-		}
-		if nodes[i].T == 0 && nodes[i].S < 0 {
-			return nil, fmt.Errorf("file node %q has negative size %d", nodes[i].H, nodes[i].S)
-		}
-		name, err := decryptNodeName(nodes[i].A, nodes[i].K)
-		if err != nil && (nodes[i].T == 0 || nodes[i].T == 1) {
-			return nil, fmt.Errorf("decrypt node %q attributes: %w", nodes[i].H, err)
-		}
-		if name != "" {
-			nodes[i].Name = name
-		}
-		if nodes[i].Name == "" {
-			nodes[i].Name = nodes[i].H
-		}
-		byHandle[nodes[i].H] = &nodes[i]
-	}
-	for i := range nodes {
-		var err error
-		nodes[i].Path, err = buildNodePath(&nodes[i], byHandle)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return nodes, nil
-}
-
-func buildNodePath(n *transferNode, byHandle map[string]*transferNode) (string, error) {
-	parts := []string{safeName(n.Name)}
-	visited := map[string]bool{n.H: true}
-	for p := n.P; p != ""; {
-		if visited[p] {
-			return "", fmt.Errorf("node parent cycle involving %q", p)
-		}
-		visited[p] = true
-		parent := byHandle[p]
-		if parent == nil {
-			return "", fmt.Errorf("node %q references missing parent %q", n.H, p)
-		}
-		if parent.P == "" {
-			break
-		}
-		parts = append(parts, safeName(parent.Name))
-		p = parent.P
-	}
-	slices.Reverse(parts)
-	return strings.Join(parts, "/"), nil
-}
-
-func resolveDownloadPath(baseDir, rel string) (string, error) {
-	root, err := filepath.Abs(baseDir)
-	if err != nil {
-		return "", err
-	}
-	native := filepath.FromSlash(rel)
-	if strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") || filepath.IsAbs(native) || filepath.VolumeName(native) != "" {
-		return "", errors.New("absolute paths are not allowed")
-	}
-	dst := filepath.Join(root, native)
-	within, err := filepath.Rel(root, dst)
-	if err != nil {
-		return "", err
-	}
-	if within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
-		return "", errors.New("path escapes the output directory")
-	}
-	return dst, nil
-}
-
-func rejectSymlinkComponents(baseDir, dst string) error {
-	rel, err := filepath.Rel(baseDir, dst)
-	if err != nil {
-		return err
-	}
-	current := baseDir
-	for _, component := range strings.Split(rel, string(filepath.Separator)) {
-		if component == "" || component == "." {
-			continue
-		}
-		current = filepath.Join(current, component)
-		st, err := os.Lstat(current)
-		if errors.Is(err, os.ErrNotExist) {
+		f.Close()
+		if err == nil {
+			screen.say("Already complete: %s (%d bytes, verified)", shown, n.Size)
 			return nil
 		}
-		if err != nil {
-			return err
-		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("download path contains symlink: %s", current)
-		}
-	}
-	return nil
-}
-
-// reservedPath records which remote node claimed a local destination, and whether
-// that destination is a directory. Two remote names that are distinct on the server
-// can still land on the same local path after safeName sanitization or Unicode/case
-// folding, so every destination is reserved before the first byte is fetched.
-type reservedPath struct {
-	label string
-	isDir bool
-}
-
-type pathReserver struct {
-	seen   map[string]reservedPath
-	folder cases.Caser
-}
-
-func newPathReserver() *pathReserver {
-	return &pathReserver{
-		seen:   map[string]reservedPath{},
-		folder: cases.Fold(),
-	}
-}
-
-func (r *pathReserver) reserveFolder(dst, label string) error {
-	key := portableDownloadPathKeyWith(&r.folder, dst)
-	if prev, ok := r.seen[key]; ok {
-		if !prev.isDir {
-			return fmt.Errorf("download path collision: %s and %s both map to %s", prev.label, label, filepath.Clean(dst))
-		}
-		return nil
-	}
-	r.seen[key] = reservedPath{label: label, isDir: true}
-	return nil
-}
-
-func (r *pathReserver) reserveFile(dst, label string) (string, error) {
-	dir, base := filepath.Split(dst)
-	dirKey := ""
-	if dir != "" {
-		dirKey = portableDownloadPathKeyWith(&r.folder, dir)
-	}
-	ext := filepath.Ext(base)
-	stem := strings.TrimSuffix(base, ext)
-	candidateBase := base
-	candidate := dst
-	for n := 1; ; n++ {
-		key := joinPortableKey(dirKey, normalizePathComponent(&r.folder, candidateBase))
-		partKey := joinPortableKey(dirKey, normalizePathComponent(&r.folder, candidateBase+".part"))
-		prev, taken := r.seen[key]
-		prevPart, partTaken := r.seen[partKey]
-		if !taken && !partTaken {
-			r.seen[key] = reservedPath{label: label}
-			r.seen[partKey] = reservedPath{label: "partial " + label}
-			return candidate, nil
-		}
-		if (taken && prev.isDir) || (partTaken && prevPart.isDir) {
-			blocker := prev.label
-			if prevPart.isDir {
-				blocker = prevPart.label
-			}
-			return "", fmt.Errorf("download path collision: %s and %s both map to %s", blocker, label, filepath.Clean(candidate))
-		}
-		if n > maxPathDisambiguation {
-			return "", fmt.Errorf("could not find a free download path for %s near %s", label, filepath.Clean(dst))
-		}
-		candidateBase = fmt.Sprintf("%s (%d)%s", stem, n, ext)
-		candidate = filepath.Join(dir, candidateBase)
-	}
-}
-
-// reserveFolderPath claims dst for a directory. Directories merge on collision:
-// renaming one would be unsound because buildNodePath derives child paths
-// independently and would not follow the rename. Real conflicts between their
-// contents are caught later by reserveFilePath.
-func reserveFolderPath(seen map[string]reservedPath, dst, label string) error {
-	return (&pathReserver{seen: seen, folder: cases.Fold()}).reserveFolder(dst, label)
-}
-
-// reserveFilePath claims dst and its .part sidecar for a file, appending " (n)" to
-// the stem until both are free. Disambiguating keeps the rest of the transfer
-// downloadable instead of failing the whole run over one collision, while still
-// guaranteeing no two nodes ever write to the same local file.
-func reserveFilePath(seen map[string]reservedPath, dst, label string) (string, error) {
-	return (&pathReserver{seen: seen, folder: cases.Fold()}).reserveFile(dst, label)
-}
-
-func normalizePathComponent(folder *cases.Caser, part string) string {
-	return folder.String(norm.NFC.String(strings.TrimRight(part, " .")))
-}
-
-func joinPortableKey(dirKey, baseKey string) string {
-	if dirKey == "" {
-		return "/" + baseKey
-	}
-	if strings.HasSuffix(dirKey, "/") {
-		return dirKey + baseKey
-	}
-	return dirKey + "/" + baseKey
-}
-
-func portableDownloadPathKey(path string) string {
-	folder := cases.Fold()
-	return portableDownloadPathKeyWith(&folder, path)
-}
-
-func portableDownloadPathKeyWith(folder *cases.Caser, path string) string {
-	vol := filepath.VolumeName(path)
-	volume := strings.ToLower(vol)
-	rest := strings.TrimPrefix(filepath.Clean(path), vol)
-	parts := strings.FieldsFunc(filepath.ToSlash(rest), func(r rune) bool { return r == '/' })
-	for i := range parts {
-		parts[i] = normalizePathComponent(folder, parts[i])
-	}
-	return volume + "/" + strings.Join(parts, "/")
-}
-
-func downloadNode(ctx context.Context, root *os.Root, xh, pwToken string, n transferNode, rel, displayPath string) error {
-	if err := root.MkdirAll(filepath.Dir(rel), 0755); err != nil {
-		return err
-	}
-	if st, err := root.Lstat(rel); err == nil {
-		if !st.Mode().IsRegular() {
-			return fmt.Errorf("download destination is not a regular file: %s", displayPath)
-		}
-		if st.Size() == n.S {
-			if err := verifyDownloadedFileInRoot(root, rel, n); err == nil {
-				fmt.Printf("Already complete: %s (%d bytes, verified)\n", displayPath, n.S)
-				return nil
-			} else {
-				fmt.Printf("Existing file failed integrity check, redownloading: %v\n", err)
-			}
-		}
+		note = ", replacing a file with other contents"
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 
-	partRel := rel + ".part"
-	existing := int64(0)
-	if st, err := root.Lstat(partRel); err == nil {
-		if !st.Mode().IsRegular() {
-			return fmt.Errorf("partial download is not a regular file: %s.part", displayPath)
-		}
-		existing = st.Size()
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if existing == n.S {
-		if err := verifyDownloadedFileInRoot(root, partRel, n); err == nil {
-			return root.Rename(partRel, rel)
-		}
-		existing = 0
-	}
-	if existing > n.S {
-		existing = 0
-	}
-
-	resumed, verified, err := downloadNodeWithRetry(ctx, root, xh, pwToken, n, partRel, displayPath+".part", existing)
+	f, err := d.openFile(n.path+".part", os.O_RDWR|os.O_CREATE)
 	if err != nil {
 		return err
 	}
-	if !verified {
-		if err := verifyDownloadedFileInRoot(root, partRel, n); err != nil {
-			if !resumed {
-				return fmt.Errorf("downloaded file failed integrity check: %w", err)
-			}
-			fmt.Printf("Integrity check failed after resume, retrying from start: %v\n", err)
-			_, retryVerified, retryErr := downloadNodeWithRetry(ctx, root, xh, pwToken, n, partRel, displayPath+".part", 0)
-			if retryErr != nil {
-				return retryErr
-			}
-			if !retryVerified {
-				if verifyErr := verifyDownloadedFileInRoot(root, partRel, n); verifyErr != nil {
-					return fmt.Errorf("downloaded file failed integrity check after retry: %w", verifyErr)
-				}
-			}
+	defer f.Close()
+	taken := inUse(f)
+	if now, err := d.root.Lstat(n.path + ".part"); taken || err != nil || now.Size() != size(f) {
+		return errors.New("another run is downloading it") // or has just finished, and a third one has begun
+	}
+	if n.macs != nil && n.shown.Load() == size(f) {
+		c.macs = n.macs
+	} else { // it is new here, or someone has changed it since
+		c.show(0)
+	}
+	if err = c.fetch(ctx, f); errors.Is(err, errCorrupt) && !n.again { // maybe an earlier run left bad data
+		n.again = data == nil
+		if err = f.Truncate(0); err == nil {
+			err = c.fetch(ctx, f)
 		}
 	}
-	return root.Rename(partRel, rel)
-}
-
-// downloadNodeWithRetry fetches a node into its .part file, absorbing transient
-// network failures instead of aborting every remaining file in the transfer. Each
-// attempt re-measures what actually landed on disk and resumes from there; only a
-// resume the server explicitly refuses restarts from byte zero, because
-// downloadNodeBytes truncates when existing == 0.
-func downloadNodeWithRetry(ctx context.Context, root *os.Root, xh, pwToken string, n transferNode, rel, displayPath string, existing int64) (resumed bool, verified bool, err error) {
-	resumed = existing > 0
-	var lastErr error
-	for attempt := 0; attempt < downloadAttempts; attempt++ {
-		if existing > 0 {
-			resumed = true
-		}
-		verified, err = downloadNodeBytes(ctx, root, xh, pwToken, n, rel, displayPath, existing)
-		if err == nil {
-			return resumed, verified, nil
-		}
-		lastErr = err
-		switch {
-		case errors.Is(err, errRangeRejected) && existing > 0:
-			fmt.Printf("Server refused to resume %s, restarting from the beginning: %v\n", displayPath, err)
-			existing = 0
-			resumed = false
-		case errors.Is(err, errDownloadTransient) && attempt < downloadAttempts-1:
-			if sleepErr := sleepWithContext(ctx, apiRetryDelay(attempt)); sleepErr != nil {
-				return resumed, false, sleepErr
-			}
-			existing = 0
-			if st, statErr := root.Lstat(rel); statErr == nil && st.Mode().IsRegular() && st.Size() <= n.S {
-				existing = st.Size()
-			}
-			if existing > 0 {
-				resumed = true
-			}
-			fmt.Printf("Download of %s failed (%v); retrying from %d bytes\n", displayPath, err, existing)
-		default:
-			return resumed, false, err
-		}
-	}
-	return resumed, false, lastErr
-}
-
-func downloadNodeBytes(ctx context.Context, root *os.Root, xh, pwToken string, n transferNode, rel, displayPath string, existing int64) (bool, error) {
-	downloadURL := fmt.Sprintf("%s/cs/g?x=%s&n=%s&fn=%s", transferAPI, url.QueryEscape(xh), url.QueryEscape(n.H), url.QueryEscape(n.Name))
-	if pwToken != "" {
-		downloadURL += "&pw=" + url.QueryEscape(pwToken)
-	}
-
-	reqCtx, reqCancel := context.WithCancel(ctx)
-	defer reqCancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, "GET", downloadURL, nil)
 	if err != nil {
-		return false, err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0")
-	req.Header.Set("Referer", origin+"/t/"+xh)
-	req.Header.Set("Origin", origin)
-	if existing > 0 {
-		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", existing))
-	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
+		if size(f) == 0 {
+			d.root.Remove(n.path + ".part") // while nobody else can use it
 		}
-		return false, fmt.Errorf("%w: %w", errDownloadTransient, sanitizeHTTPError(err, req.URL))
+		n.macs = c.macs
+		return err
 	}
-	defer resp.Body.Close()
-	if existing > 0 && resp.StatusCode == http.StatusOK {
-		existing = 0
+	// The file is locked until it is closed, so it gets its final name first. Some network
+	// drives tell only then that they could not write something.
+	if err = cmp.Or(d.root.Rename(n.path+".part", n.path), f.Close()); err == nil {
+		screen.say("Downloaded: %s (%d bytes%s)", shown, n.Size, note)
 	}
-
-	idleBody := newIdleTimeoutReader(resp.Body, downloadIdleTimeout, reqCancel)
-	defer idleBody.Close()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		body, _ := io.ReadAll(io.LimitReader(idleBody, 4096))
-		statusErr := fmt.Errorf("download HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
-		switch {
-		case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
-			return false, fmt.Errorf("%w: %w", errRangeRejected, statusErr)
-		case isTransientHTTPStatus(resp.StatusCode):
-			return false, fmt.Errorf("%w: %w", errDownloadTransient, statusErr)
-		}
-		return false, statusErr
-	}
-	if resp.StatusCode == http.StatusPartialContent {
-		if existing == 0 {
-			return false, errors.New("download server returned an unexpected partial response")
-		}
-		if err := validateContentRange(resp.Header.Get("Content-Range"), existing, n.S); err != nil {
-			return false, fmt.Errorf("%w: %w", errRangeRejected, err)
-		}
-	}
-
-	var (
-		fileKey   []uint32
-		macWriter *streamingFileMAC
-	)
-	if existing == 0 {
-		fileKey, err = decodeFileKey(n.K)
-		if err != nil {
-			return false, err
-		}
-		macWriter, err = newStreamingFileMAC(fileKey, n.S)
-		if err != nil {
-			return false, err
-		}
-	}
-
-	flags := os.O_CREATE | os.O_WRONLY
-	if existing > 0 {
-		flags |= os.O_APPEND
-	} else {
-		flags |= os.O_TRUNC
-	}
-	f, err := root.OpenFile(rel, flags, 0644)
-	if err != nil {
-		return false, err
-	}
-	fmt.Printf("Downloading %s -> %s\n", n.Name, displayPath)
-	remaining := n.S - existing
-	limited := &io.LimitedReader{R: idleBody, N: remaining + 1}
-	var dst io.Writer = f
-	if macWriter != nil {
-		dst = io.MultiWriter(f, macWriter)
-	}
-	copyErr := copyWithProgress(dst, limited, existing, n.S)
-	closeErr := f.Close()
-	if copyErr != nil {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		// A reset or stall mid-body is retryable; the bytes already flushed stay put.
-		return false, fmt.Errorf("%w: %w", errDownloadTransient, copyErr)
-	}
-	if closeErr != nil {
-		return false, closeErr
-	}
-	if limited.N == 0 {
-		return false, fmt.Errorf("download exceeded expected size of %d bytes", n.S)
-	}
-	st, err := root.Stat(rel)
-	if err != nil {
-		return false, err
-	}
-	if st.Size() != n.S {
-		return false, fmt.Errorf("%w: download ended at %d bytes, want %d", errDownloadTransient, st.Size(), n.S)
-	}
-	if macWriter != nil {
-		if err := macWriter.Verify(fileKey); err != nil {
-			return false, fmt.Errorf("downloaded file failed integrity check: %w", err)
-		}
-		return true, nil
-	}
-	return false, nil
+	return err
 }
 
-func validateContentRange(header string, start, total int64) error {
-	if !strings.HasPrefix(header, "bytes ") {
-		return fmt.Errorf("invalid Content-Range %q", header)
+// size returns the length of f, or -1 if the drive is gone.
+func size(f *os.File) int64 {
+	if end, err := f.Seek(0, io.SeekEnd); err == nil {
+		return end
 	}
-	byteRange, totalText, ok := strings.Cut(strings.TrimPrefix(header, "bytes "), "/")
-	if !ok {
-		return fmt.Errorf("invalid Content-Range %q", header)
-	}
-	startText, endText, ok := strings.Cut(byteRange, "-")
-	if !ok {
-		return fmt.Errorf("invalid Content-Range %q", header)
-	}
-	gotStart, startErr := strconv.ParseInt(startText, 10, 64)
-	gotEnd, endErr := strconv.ParseInt(endText, 10, 64)
-	gotTotal, totalErr := strconv.ParseInt(totalText, 10, 64)
-	if startErr != nil || endErr != nil || totalErr != nil || gotStart != start || gotEnd != total-1 || gotTotal != total {
-		return fmt.Errorf("unexpected Content-Range %q, want bytes %d-%d/%d", header, start, total-1, total)
-	}
-	return nil
+	return -1
 }
 
-// idleTimeoutReader aborts a stalled Read by invoking cancel (typically the HTTP
-// request's CancelFunc) when no bytes arrive within timeout. One reusable timer
-// avoids spawning a goroutine per Read and avoids leaking readers on timeout.
-type idleTimeoutReader struct {
-	reader   io.Reader
-	timeout  time.Duration
-	cancel   context.CancelFunc
-	timer    *time.Timer
-	timedOut atomic.Bool
+// inUse locks a file and reports whether another run of this program was faster.
+var inUse = func(*os.File) bool { return false }
+
+// openFile opens a file but nothing else: a link or a device could lead anywhere.
+func (d *download) openFile(name string, mode int) (*os.File, error) {
+	if st, err := d.root.Lstat(name); err == nil && !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is in the way and is not a regular file", path.Base(name))
+	}
+	return d.root.OpenFile(name, mode, 0o644)
 }
 
-func newIdleTimeoutReader(r io.Reader, timeout time.Duration, cancel context.CancelFunc) *idleTimeoutReader {
-	ir := &idleTimeoutReader{
-		reader:  r,
-		timeout: timeout,
-		cancel:  cancel,
-	}
-	ir.timer = time.AfterFunc(math.MaxInt64, func() {
-		ir.timedOut.Store(true)
-		if ir.cancel != nil {
-			ir.cancel()
+// contents is what one file should contain and how to get it.
+type contents struct {
+	*download
+	*node
+	data   []byte // if it is here already, else nil
+	key    fileKey
+	packed []byte   // the node key, which includes the checksum
+	cuts   []int64  // part i lies between cuts[i] and cuts[i+1]
+	macs   [][]byte // of the parts that are known to be on disk
+}
+
+// show makes the progress line count so many bytes of this file.
+func (c *contents) show(n int64) { screen.add(n-c.shown.Swap(n), 0) }
+
+// count adds n bytes to that, which are new here.
+func (c *contents) count(n int64) {
+	c.shown.Add(n)
+	gained.Add(n)
+	screen.add(n, 0)
+}
+
+// fetch completes f. It goes on as long as every try brings something.
+func (c *contents) fetch(ctx context.Context, f *os.File) error {
+	return c.retry(ctx, patience/300, func() (bool, error) {
+		before := size(f)
+		err := c.complete(ctx, f)
+		if temporary(err) && c.server == "." { // the API has no link right now, and to insist would only keep it busy
+			err = remoteError{err, false}
 		}
+		return size(f) > before, err
 	})
-	ir.timer.Stop()
-	return ir
 }
 
-func (r *idleTimeoutReader) Read(p []byte) (int, error) {
-	r.timer.Reset(r.timeout)
-	n, err := r.reader.Read(p)
-	r.timer.Stop()
-	if err != nil && !errors.Is(err, io.EOF) && r.timedOut.Load() {
-		return n, fmt.Errorf("%w: download stalled for %s", errDownloadTransient, r.timeout)
+// retry is the function of that name for contents. If it gives up, nobody else asks the same
+// server in this round.
+func (c *contents) retry(ctx context.Context, limit time.Duration, op func() (progress bool, err error)) error {
+	err := retry(ctx, limit, new(atomic.Int64), op)
+	if temporary(err) {
+		c.mute.LoadOrStore(c.server, err)
 	}
-	return n, err
+	return err
 }
 
-func (r *idleTimeoutReader) Close() {
-	r.timer.Stop()
-}
-
-func verifyDownloadedFile(path string, n transferNode) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return verifyDownloadedReader(f, n)
-}
-
-func verifyDownloadedFileInRoot(root *os.Root, path string, n transferNode) error {
-	f, err := root.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return verifyDownloadedReader(f, n)
-}
-
-func verifyDownloadedReader(f *os.File, n transferNode) error {
+// complete downloads what f lacks and checks all of it. The contents are written from
+// front to back, so the size of f says how much is there.
+func (c *contents) complete(ctx context.Context, f *os.File) error {
 	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
-	if !st.Mode().IsRegular() {
-		return errors.New("download is not a regular file")
+	had, whole := st.Size(), 0
+	if had > c.Size {
+		return errCorrupt
 	}
-	if st.Size() != n.S {
-		return fmt.Errorf("size mismatch: got %d bytes, want %d bytes", st.Size(), n.S)
+	for whole < len(c.macs) && c.cuts[whole+1] <= had {
+		whole++
 	}
-	fileKey, err := decodeFileKey(n.K)
-	if err != nil {
-		return err
-	}
-	macWriter, err := newStreamingFileMAC(fileKey, n.S)
-	if err != nil {
-		return err
-	}
-	if n.S > 0 {
-		buf := make([]byte, 256*1024)
-		if _, err := io.CopyBuffer(macWriter, f, buf); err != nil {
+	err = each(ctx, whole, runtime.NumCPU(), one, func(_ context.Context, i int) error {
+		if c.macs[i] != nil {
+			return nil
+		}
+		part := make([]byte, c.cuts[i+1]-c.cuts[i])
+		if _, err := f.ReadAt(part, c.cuts[i]); err != nil {
 			return err
 		}
+		c.macs[i] = c.key.macs(part, c.cuts[i])
+		c.arrived.Store(time.Now().UnixNano())
+		c.count(int64(len(part)))
+		return nil
+	})
+	if err == nil && whole < len(c.macs) {
+		c.show(had)
+		err = c.receive(ctx, f, whole, had)
 	}
-	return macWriter.Verify(fileKey)
+	// Old versions of this program gave empty files a wrong checksum.
+	if err == nil && c.Size > 0 && !bytes.Equal(c.key.pack(bytes.Join(c.macs, nil)), c.packed) {
+		err = errCorrupt
+	}
+	return err
 }
+
+// receive downloads part i of f, of which some may be there, and all after it. They come
+// as one stream: several at once are slower, or no faster, unless the line is very long.
+func (c *contents) receive(ctx context.Context, f *os.File, i int, had int64) error {
+	body, stop, err := c.open(ctx, had, c.Size)
+	if err != nil {
+		return err
+	}
+	defer stop(nil)
+	body = io.TeeReader(body, counter(c.count))
+	buf := make([]byte, min(c.Size, partSize))
+	for ; i < len(c.macs); i++ {
+		part := buf[:c.cuts[i+1]-c.cuts[i]]
+		old := max(had-c.cuts[i], 0)
+		if _, err := f.ReadAt(part[:old], c.cuts[i]); err != nil {
+			return err
+		}
+		n, failed := io.ReadFull(body, part[old:])
+		if _, err := f.WriteAt(part[old:][:n], c.cuts[i]+old); err != nil {
+			if c.cuts[i]+old == 0 { // a full disk is full for every file, but one may just be too big
+				c.stop(err)
+			}
+			return err
+		}
+		if failed != nil { // the next try needs less
+			return remote(failed)
+		}
+		c.macs[i] = c.key.macs(part, c.cuts[i])
+	}
+	return nil
+}
+
+type link struct {
+	G string // the URL
+	S int64  // the size of the file
+}
+
+func (c *contents) link(ctx context.Context) (l link, err error) {
+	err = c.api.once(ctx, map[string]any{"a": "g", "n": c.Handle, "pt": 1, "g": 1, "ssl": 1}, &l)
+	c.server = path.Dir(l.G) // "." if there is none
+	if refused(err) && temporary(err) && c.quiet() > patience {
+		c.stop(err) // someone has waited in vain, and without the API there is nothing to be had
+	}
+	if err == nil && l.G == "" {
+		err = errors.New("the server gave no download link")
+	}
+	return l, err
+}
+
+// open asks for the contents between two offsets. If the server refuses, the link may be
+// worn out. If the answer makes no sense, someone in between may not know ranges: then a
+// file is read from the beginning, but the zip file, which has no key, is not worth that.
+// The caller has to call stop at last, which closes the connection.
+func (c *contents) open(ctx context.Context, from, to int64) (io.Reader, context.CancelCauseFunc, error) {
+	if c.data != nil {
+		return bytes.NewReader(c.data[from:to]), func(error) {}, nil
+	}
+	wanted := []string{"Range", fmt.Sprintf("bytes=%d-%d", from, to-1)}
+	for tries := 3; ; tries-- {
+		link, err := c.link(ctx)
+		if why, mute := c.mute.Load(c.server); mute && err == nil {
+			return nil, nil, remoteError{why.(error), false}
+		}
+		if err != nil {
+			c.asked = time.Now()
+			return nil, nil, err
+		}
+		if tries == 1 {
+			wanted = nil
+		}
+		resp, stop, err := c.ask(ctx, link.G, wanted)
+		page := err == nil && strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") // to sign in to a network, maybe
+		switch {
+		case refused(err) && tries > 1:
+			continue
+		case err != nil:
+			if codeOf(err) == codeQuota {
+				c.stop(err)
+			}
+			return nil, nil, err
+		case resp.StatusCode == 206 && strings.HasPrefix(resp.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-", from)):
+			return c.arriving(resp.Body), stop, nil
+		case resp.StatusCode == 200 && c.Key != "" && (resp.ContentLength == c.Size || resp.ContentLength < 0 && !page):
+			body := c.arriving(resp.Body)
+			if _, err = io.CopyN(io.Discard, body, from); err == nil {
+				return body, stop, nil
+			}
+			err = remote(err)
+		default:
+			err = remoteError{errors.New("got something else instead of the file"), c.Key != ""}
+		}
+		stop(nil)
+		if tries == 1 {
+			return nil, nil, err
+		}
+	}
+}
+
+// ask sends a request and watches it until someone calls stop. It does that itself if the
+// server takes too long to answer. While the request waits for a connection, and once the
+// answer has begun, the line may just be slow, so then only silence on all connections counts.
+// The longer that is, the more time there is, up to stallTimeout.
+func (c *contents) ask(ctx context.Context, url string, header []string) (*http.Response, context.CancelCauseFunc, error) {
+	ctx, stop := context.WithCancelCause(ctx)
+	// A connection that fails says why, so that gets a little more time than it takes.
+	limit := min(max(connectTimeout+time.Second, c.quiet()/2), stallTimeout)
+	var asked atomic.Int64 // when the server got the request that it has not answered yet, or 0
+	background.Go(func() {
+		for left := limit; left > 0; left = limit - time.Since(time.Unix(0, cmp.Or(asked.Load(), c.arrived.Load()))) {
+			select {
+			case <-time.After(left):
+			case <-ctx.Done():
+				return
+			}
+		}
+		httpClient.CloseIdleConnections() // after a change of network they are just as dead
+		stop(errSilent)
+	})
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { asked.Store(time.Now().UnixNano()) }}
+	resp, err := request(httptrace.WithClientTrace(ctx, trace), "GET", url, nil, header...)
+	if began := asked.Swap(0); !errors.Is(err, errSilent) || began > 0 && time.Since(time.Unix(0, began)) >= limit {
+		c.asked = time.Now() // else it is still its turn, even if it got a connection at last
+	}
+	if err != nil {
+		stop(nil)
+	}
+	return resp, stop, err
+}
+
+// arriving takes note of all that someone reads from body.
+func (d *download) arriving(body io.Reader) io.Reader {
+	return io.TeeReader(body, counter(func(n int64) {
+		d.arrived.Store(time.Now().UnixNano())
+		screen.add(0, n)
+	}))
+}
+
+// counter is told how many bytes pass through an io.TeeReader.
+type counter func(n int64)
+
+func (c counter) Write(p []byte) (int, error) { c(int64(len(p))); return len(p), nil }

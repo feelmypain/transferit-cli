@@ -1,12 +1,13 @@
 package main
 
 import (
+	"cmp"
 	"context"
-	"crypto/aes"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,558 +15,328 @@ import (
 )
 
 func runAccount(ctx context.Context, args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		accountUsage()
-		return nil
-	}
-	switch args[0] {
-	case "login":
-		return runAccountLogin(ctx, args[1:])
-	case "status":
-		return runAccountStatus(args[1:])
-	case "logout":
-		return runAccountLogout(args[1:])
-	default:
-		return fmt.Errorf("unknown account command %q", args[0])
-	}
-}
-
-func accountUsage() {
-	prog := programName()
-	fmt.Fprintf(os.Stderr, `Usage:
-  %[1]s account login --email EMAIL [--password PASS] [--save-password]
-  %[1]s account status
-  %[1]s account logout
-
-Account options:
-  --email EMAIL       MEGA account email
-  --password PASS     MEGA account password; prompted if omitted
-  --mfa CODE          two-factor authentication code, if the account requires it
-  --save-password     save the account password in the local config file
-  --no-save           validate login but do not save the session
-
-The saved config path is:
-  %s
-`, prog, mustConfigPath())
-}
-
-func runAccountLogin(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("account login", flag.ContinueOnError)
-	email := fs.String("email", "", "MEGA account email")
-	password := fs.String("password", "", "MEGA account password")
-	mfa := fs.String("mfa", "", "MEGA two-factor code")
-	savePassword := fs.Bool("save-password", false, "save account password in local config")
-	noSave := fs.Bool("no-save", false, "validate login without saving anything")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("account login does not take positional arguments")
-	}
-
-	cfg, _, err := loadSavedConfig()
+	var who login
+	noSave, forget := false, false
+	flags := flag.NewFlagSet("account", flag.ContinueOnError)
+	flags.StringVar(&who.email, "email", "", "")
+	flags.StringVar(&who.password, "password", "", "")
+	flags.StringVar(&who.mfa, "mfa", "", "")
+	flags.BoolVar(&who.keep, "save-password", false, "")
+	flags.BoolVar(&noSave, "no-save", false, "")
+	args, err := parse(flags, args)
 	if err != nil {
 		return err
 	}
-
-	_, loginEmail, err := authenticateAccount(ctx, cfg, accountAuthOpts{
-		email:        *email,
-		password:     *password,
-		mfa:          strings.TrimSpace(*mfa),
-		savePassword: *savePassword,
-		persist:      !*noSave,
-	})
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Login OK for %s.\n", loginEmail)
-	if *noSave {
-		return nil
-	}
-	fmt.Printf("Saved account session to %s.\n", mustConfigPath())
-	if *savePassword {
-		fmt.Println("Saved account password too. Protect the config file as an account credential.")
-	}
-	return nil
-}
-
-func runAccountStatus(args []string) error {
-	fs := flag.NewFlagSet("account status", flag.ContinueOnError)
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("account status does not take positional arguments")
-	}
-
-	cfg, exists, err := loadSavedConfig()
-	if err != nil {
-		return err
-	}
-	fmt.Printf("Config: %s\n", mustConfigPath())
-	if !exists || cfg.Account.Email == "" {
-		fmt.Println("No saved MEGA account.")
-		return nil
-	}
-	fmt.Printf("Email: %s\n", cfg.Account.Email)
-	fmt.Printf("Saved session: %t\n", cfg.Account.SID != "")
-	fmt.Printf("Saved password: %t\n", cfg.Account.Password != "")
-	if cfg.Account.UpdatedAt != "" {
-		fmt.Printf("Updated: %s\n", cfg.Account.UpdatedAt)
-	}
-	return nil
-}
-
-func runAccountLogout(args []string) error {
-	fs := flag.NewFlagSet("account logout", flag.ContinueOnError)
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("account logout does not take positional arguments")
-	}
+	flags.Visit(func(f *flag.Flag) { forget = forget || f.Name == "save-password" && !who.keep })
 	path, err := configPath()
+	switch {
+	case len(args) == 0 || args[0] == "help":
+		return flag.ErrHelp
+	case err != nil:
+		return err
+	case len(args) > 1 || args[0] != "login" && flags.NFlag() > 0:
+		return fmt.Errorf("account %s takes no arguments", args[0])
+	case args[0] == "logout":
+		return forgetAccount(path)
+	case args[0] == "status":
+		return showAccount(path)
+	case args[0] != "login":
+		return fmt.Errorf("unknown account command %q", args[0])
+	case noSave && who.keep:
+		return errors.New("--save-password and --no-save exclude each other")
+	}
+
+	saved, err := loadAccount()
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	who.email = cmp.Or(strings.TrimSpace(who.email), saved.Email)
+	sid, err := who.signIn(ctx, "")
+	if err != nil {
 		return err
 	}
-	fmt.Printf("Removed saved account config: %s\n", path)
+	screen.say("Login OK for %s.", who.email)
+	if noSave {
+		return nil
+	}
+	if saved, err = loadAccount(); err != nil { // again, in case it changed at the prompt
+		return err
+	}
+	if forget {
+		saved.Password = ""
+	}
+	if err := who.save(sid, saved); err != nil {
+		return err
+	}
+	screen.say("Saved account session to %s.", path)
+	if who.keep {
+		screen.say("Saved account password too. Protect the config file as an account credential.")
+	}
 	return nil
 }
 
-type accountAuthOpts struct {
-	email              string
-	password           string
-	mfa                string
-	savePassword       bool
-	allowSavedPassword bool
-	persist            bool
-	missingCredsErr    string
+func showAccount(path string) error {
+	saved, err := loadAccount()
+	if err != nil {
+		return err
+	}
+	screen.say("Config: %s", path)
+	if saved.Email == "" {
+		screen.say("No saved MEGA account.")
+		return nil
+	}
+	screen.say("Email: %s", saved.Email)
+	screen.say("Saved session: %t", saved.SID != "")
+	screen.say("Saved password: %t", saved.Password != "")
+	if saved.UpdatedAt != "" {
+		screen.say("Updated: %s", saved.UpdatedAt)
+	}
+	return nil
 }
 
-func authenticateAccount(ctx context.Context, cfg savedConfig, opts accountAuthOpts) (session, string, error) {
-	email := normalizeEmail(opts.email)
-	if email == "" {
-		email = normalizeEmail(cfg.Account.Email)
+// login is what the user told us about an account.
+type login struct {
+	email, password, mfa string
+	keep                 bool // save the password too
+}
+
+// session returns a session to upload with: the saved one if it fits and need not be
+// fresh, otherwise a new one.
+func (l *login) session(ctx context.Context, fresh bool) (sid string, err error) {
+	saved, err := loadAccount()
+	if err != nil {
+		return "", err
 	}
-	if email == "" {
-		entered, err := promptLine("MEGA account email: ")
-		if err != nil {
-			return session{}, "", err
+	l.email = cmp.Or(strings.TrimSpace(l.email), saved.Email)
+	same := strings.EqualFold(l.email, saved.Email)
+	if same && saved.SID != "" && l.password == "" && !fresh {
+		if l.keep && saved.Password == "" {
+			screen.warn("The password is only saved when a login is needed. To save it anyway, use account login --save-password.")
 		}
-		email = normalizeEmail(entered)
+		screen.say("Using saved MEGA account session for %s.", saved.Email)
+		return saved.SID, nil
 	}
-	if email == "" {
-		if opts.missingCredsErr != "" {
-			return session{}, "", errors.New(opts.missingCredsErr)
-		}
-		return session{}, "", errors.New("MEGA account email is required")
+	spare := ""
+	if same {
+		spare = saved.Password
 	}
-
-	password := opts.password
-	passwordFromConfig := false
-	if password == "" && opts.allowSavedPassword && cfg.Account.Password != "" && strings.EqualFold(email, cfg.Account.Email) {
-		password = cfg.Account.Password
-		passwordFromConfig = true
+	if sid, err = l.signIn(ctx, spare); err != nil {
+		return "", err
 	}
-	if password == "" {
-		entered, err := promptSecret(ctx, "MEGA account password: ")
-		if err != nil {
-			return session{}, "", err
-		}
-		password = entered
+	// Another account stays saved unless the user wants this one saved, and an account
+	// that was removed in the meantime stays removed.
+	now, err := loadAccount()
+	if err == nil && (l.keep || now.Email == saved.Email && (same || saved.Email == "")) {
+		err = l.save(sid, now)
 	}
-	if password == "" {
-		if opts.missingCredsErr != "" {
-			return session{}, "", errors.New(opts.missingCredsErr)
-		}
-		return session{}, "", errors.New("MEGA account password is required")
-	}
-
-	fmt.Printf("Logging in to MEGA account %s...\n", email)
-	sess, err := loginMegaAccount(ctx, email, password, opts.mfa)
 	if err != nil {
-		return session{}, "", err
+		screen.warn("Could not save the session: %v", err)
 	}
-	if opts.persist {
-		passwordToStore := passwordToPersist(cfg, email, password, opts.savePassword, passwordFromConfig)
-		if err := saveAccountSessionWithConfig(cfg, email, passwordToStore, sess); err != nil {
-			return session{}, "", err
+	screen.say("Using MEGA account session for %s.", l.email)
+	return sid, nil
+}
+
+// signIn opens a session, asking for whatever is missing. spare is a saved password.
+func (l *login) signIn(ctx context.Context, spare string) (string, error) {
+	if l.email == "" {
+		var err error
+		if l.email, err = prompt(ctx, "MEGA account email: ", false); err != nil {
+			return "", err
 		}
 	}
-	return sess, email, nil
-}
-
-func resolveUploadSession(ctx context.Context, useAccount bool, accountEmail, accountPassword, mfa string, savePassword bool) (session, string, error) {
-	if !useAccount {
-		fmt.Println("Creating anonymous MEGA/transfer.it session...")
-		sess, err := createAnonymousSession(ctx)
-		return sess, "anonymous MEGA/transfer.it session", err
-	}
-
-	cfg, _, err := loadSavedConfig()
-	if err != nil {
-		return session{}, "", err
-	}
-
-	email := normalizeEmail(accountEmail)
-	if email == "" {
-		email = normalizeEmail(cfg.Account.Email)
-	}
-	if accountPassword == "" && cfg.Account.SID != "" && (email == "" || strings.EqualFold(email, cfg.Account.Email)) {
-		label := "saved MEGA account session"
-		if cfg.Account.Email != "" {
-			label += " for " + cfg.Account.Email
+	l.email = strings.ToLower(strings.TrimSpace(l.email))
+	l.password = cmp.Or(l.password, spare)
+	for {
+		if l.password == "" {
+			var err error
+			if l.password, err = prompt(ctx, "MEGA password for "+l.email+": ", true); err != nil {
+				return "", err
+			}
 		}
-		return session{sid: cfg.Account.SID}, label, nil
+		screen.say("Logging in to MEGA account %s...", l.email)
+		sid, err := l.open(ctx)
+		switch code := codeOf(err); {
+		case code == codeNotFound && l.password == spare:
+			screen.warn("The saved password is no longer right.")
+			l.password, spare = "", ""
+		case code == codeNotFound:
+			return "", errors.New("wrong email address or password")
+		case code == codeNeedsMFA && l.mfa == "":
+			if l.mfa, err = prompt(ctx, "Two-factor code: ", false); err != nil {
+				return "", fmt.Errorf("this account needs a two-factor code: %w", err)
+			}
+		case code == codeNeedsMFA || code == codeWrongMFA:
+			return "", errors.New("wrong two-factor code")
+		default:
+			return sid, err
+		}
 	}
-
-	sess, loggedEmail, err := authenticateAccount(ctx, cfg, accountAuthOpts{
-		email:              accountEmail,
-		password:           accountPassword,
-		mfa:                mfa,
-		savePassword:       savePassword,
-		allowSavedPassword: true,
-		persist:            true,
-	})
-	if err != nil {
-		return session{}, "", err
-	}
-	return sess, "MEGA account session for " + loggedEmail, nil
 }
 
-func refreshAccountSession(ctx context.Context, accountEmail, accountPassword, mfa string, savePassword bool) (session, string, error) {
-	cfg, _, err := loadSavedConfig()
-	if err != nil {
-		return session{}, "", err
+// open does the actual login.
+func (l *login) open(ctx context.Context) (string, error) {
+	api := newClient(ctx, megaAPI, "", 1)
+	var method struct {
+		V int
+		S string
 	}
-	sess, email, err := authenticateAccount(ctx, cfg, accountAuthOpts{
-		email:              accountEmail,
-		password:           accountPassword,
-		mfa:                mfa,
-		savePassword:       savePassword,
-		allowSavedPassword: true,
-		persist:            true,
-		missingCredsErr:    "MEGA account email and password are required to refresh the account session",
-	})
-	if err != nil {
-		return session{}, "", err
+	if err := api.do(ctx, map[string]any{"a": "us0", "user": l.email}, &method); err != nil {
+		return "", err
 	}
-	return sess, "refreshed MEGA account session for " + email, nil
-}
-
-func createAnonymousSession(ctx context.Context) (session, error) {
-	masterKey, err := randomWords(4)
-	if err != nil {
-		return session{}, err
-	}
-	passwordKey, err := randomWords(4)
-	if err != nil {
-		return session{}, err
-	}
-	ssc, err := randomWords(4)
-	if err != nil {
-		return session{}, err
-	}
-	encryptedMaster, err := encryptWords(passwordKey, masterKey)
-	if err != nil {
-		return session{}, err
-	}
-	encryptedSSC, err := encryptWords(masterKey, ssc)
-	if err != nil {
-		return session{}, err
-	}
-	upReq := []map[string]any{{
-		"a":  "up",
-		"k":  b64Encode(wordsToBytes(encryptedMaster)),
-		"ts": b64Encode(append(wordsToBytes(ssc), wordsToBytes(encryptedSSC)...)),
-	}}
-	var upRes []string
-	if err := (&apiClient{base: megaAPI}).callOnce(ctx, upReq, nil, &upRes); err != nil {
-		return session{}, err
-	}
-	if len(upRes) != 1 {
-		return session{}, errors.New("unexpected up response")
-	}
-
-	var usRes []struct {
-		TSID string `json:"tsid"`
-		Key  string `json:"k"`
-	}
-	if err := (&apiClient{base: megaAPI}).call(ctx, []map[string]any{{"a": "us", "user": upRes[0]}}, nil, &usRes); err != nil {
-		return session{}, err
-	}
-	if len(usRes) != 1 {
-		return session{}, errors.New("unexpected us response")
-	}
-	encKeyBytes, err := b64Decode(usRes[0].Key)
-	if err != nil {
-		return session{}, err
-	}
-	decMaster, err := decryptWords(passwordKey, bytesToWords(encKeyBytes))
-	if err != nil {
-		return session{}, err
-	}
-	sid, err := sidFromTSID(usRes[0].TSID, decMaster)
-	if err != nil {
-		return session{}, err
-	}
-	return session{sid: sid, masterKey: decMaster}, nil
-}
-
-type megaLoginMethod struct {
-	Version int    `json:"v"`
-	Salt    string `json:"s"`
-}
-
-type megaLoginResponse struct {
-	Key   string `json:"k"`
-	CSID  string `json:"csid"`
-	PrivK string `json:"privk"`
-	TSID  string `json:"tsid"`
-	MFAE  int    `json:"mfae,omitempty"`
-}
-
-func loginMegaAccount(ctx context.Context, email, password, mfa string) (session, error) {
-	email = normalizeEmail(email)
-	if email == "" {
-		return session{}, errors.New("MEGA account email is required")
-	}
-	if password == "" {
-		return session{}, errors.New("MEGA account password is required")
-	}
-
-	method, err := getMegaLoginMethod(ctx, email)
-	if err != nil {
-		return session{}, err
-	}
-
-	var passwordKey []uint32
-	var userHash string
-	switch method.Version {
+	var key []byte
+	var proof string
+	var err error
+	switch method.V {
+	case 0, 1:
+		key, proof = loginKeyV1(l.email, l.password)
 	case 2:
-		passwordKey, userHash, err = deriveMegaV2Login(password, method.Salt)
+		key, proof, err = loginKeyV2(l.password, method.S)
 	default:
-		passwordKey, userHash, err = deriveMegaV1Login(email, password)
+		err = fmt.Errorf("this account uses an unknown login method (version %d)", method.V)
 	}
 	if err != nil {
-		return session{}, err
+		return "", err
 	}
-	return completeMegaLogin(ctx, email, userHash, passwordKey, mfa)
+	command := map[string]any{"a": "us", "user": l.email, "uh": proof}
+	if code := strings.Join(strings.Fields(l.mfa), ""); code != "" { // some apps show it with a gap
+		command["mfa"] = code
+	}
+	var answer struct{ K, CSID, PrivK, TSID string }
+	if err := api.do(ctx, command, &answer); err != nil {
+		return "", err
+	}
+	sealed, err := decode64(answer.K)
+	if err != nil || len(sealed) != 16 {
+		return "", errBadSession
+	}
+	master := ecb(newAES(key).Decrypt, sealed)
+	if answer.TSID != "" {
+		return openTSID(answer.TSID, master)
+	}
+	return openCSID(answer.CSID, answer.PrivK, master)
 }
 
-func getMegaLoginMethod(ctx context.Context, email string) (megaLoginMethod, error) {
-	var raw []json.RawMessage
-	err := (&apiClient{base: megaAPI}).call(ctx, []map[string]any{{"a": "us0", "user": email}}, nil, &raw)
+// guestSession opens a session without an account, by making up a user.
+func guestSession(ctx context.Context) (string, error) {
+	api := newClient(ctx, megaAPI, "", 1)
+	password, master, check := randomBytes(16), randomBytes(16), randomBytes(16)
+	var user string
+	err := api.do(ctx, map[string]any{"a": "up", "k": encode64(ecb(newAES(password).Encrypt, master)),
+		"ts": encode64(append(check, ecb(newAES(master).Encrypt, check)...))}, &user)
+	var answer struct{ TSID string }
+	if err == nil {
+		err = api.do(ctx, map[string]any{"a": "us", "user": user}, &answer)
+	}
 	if err != nil {
-		return megaLoginMethod{}, err
+		return "", err
 	}
-	if len(raw) != 1 {
-		return megaLoginMethod{}, errors.New("unexpected us0 response")
-	}
-	var method megaLoginMethod
-	if err := json.Unmarshal(raw[0], &method); err != nil {
-		return megaLoginMethod{}, err
-	}
-	if method.Version == 0 {
-		method.Version = 1
-	}
-	return method, nil
+	screen.say("Using anonymous MEGA/transfer.it session.")
+	return openTSID(answer.TSID, master)
 }
 
-func completeMegaLogin(ctx context.Context, email, userHash string, passwordKey []uint32, mfa string) (session, error) {
-	req := map[string]any{"a": "us", "user": email, "uh": userHash}
-	if mfa != "" {
-		req["mfa"] = mfa
-	}
-	var raw []json.RawMessage
-	err := (&apiClient{base: megaAPI}).call(ctx, []map[string]any{req}, nil, &raw)
-	if err != nil {
-		var apiErr apiError
-		if errors.As(err, &apiErr) && apiErr.Code == -26 {
-			return session{}, errors.New("MEGA account requires two-factor authentication; pass --mfa CODE")
-		}
-		return session{}, err
-	}
-	if len(raw) != 1 {
-		return session{}, errors.New("unexpected us response")
-	}
+// account is what the config file remembers.
+type account struct {
+	Email     string `json:"email,omitempty"`
+	Password  string `json:"password,omitempty"`
+	SID       string `json:"sid,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
 
-	var res megaLoginResponse
-	if err := json.Unmarshal(raw[0], &res); err != nil {
-		return session{}, err
-	}
-	if res.Key == "" {
-		if res.MFAE != 0 {
-			return session{}, errors.New("MEGA account requires two-factor authentication; pass --mfa CODE")
-		}
-		return session{}, fmt.Errorf("MEGA login response did not include an encrypted master key: %s", string(raw[0]))
-	}
-
-	encKeyBytes, err := b64Decode(res.Key)
-	if err != nil {
-		return session{}, err
-	}
-	if len(encKeyBytes)%aes.BlockSize != 0 {
-		return session{}, fmt.Errorf("encrypted master key is not AES-aligned: %d bytes", len(encKeyBytes))
-	}
-	masterKey, err := decryptWords(passwordKey, bytesToWords(encKeyBytes))
-	if err != nil {
-		return session{}, err
-	}
-	if len(masterKey) < 4 {
-		return session{}, errors.New("decrypted master key is too short")
-	}
-	masterKey = masterKey[:4]
-
-	if res.TSID != "" {
-		sid, err := sidFromTSID(res.TSID, masterKey)
-		if err != nil {
-			return session{}, err
-		}
-		return session{sid: sid, masterKey: masterKey}, nil
-	}
-
-	if res.CSID == "" || res.PrivK == "" {
-		return session{}, errors.New("MEGA login response did not include csid/privk session material")
-	}
-	sid, err := sidFromCSID(res.CSID, res.PrivK, masterKey)
-	if err != nil {
-		return session{}, err
-	}
-	return session{sid: sid, masterKey: masterKey}, nil
+type config struct {
+	Version int     `json:"version"`
+	Account account `json:"account"`
 }
 
 func configPath() (string, error) {
-	base, err := os.UserConfigDir()
-	if err != nil || base == "" {
+	dir, err := os.UserConfigDir()
+	if err != nil {
 		home, homeErr := os.UserHomeDir()
 		if homeErr != nil {
-			if err != nil {
-				return "", err
-			}
-			return "", homeErr
+			return "", err
 		}
-		base = filepath.Join(home, ".config")
+		dir = filepath.Join(home, ".config")
 	}
-	return filepath.Join(base, "transferit-cli", "config.json"), nil
+	path := filepath.Join(dir, "transferit-cli", "config.json")
+	// It may be a link, which an os.Root would not follow. After a logout it leads nowhere.
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		path = real
+	} else if target, err := os.Readlink(path); err == nil {
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		path = target
+	}
+	return path, nil
 }
 
-func mustConfigPath() string {
+func loadAccount() (account, error) {
+	var c config
 	path, err := configPath()
 	if err != nil {
-		return filepath.Join(".config", "transferit-cli", "config.json")
+		return c.Account, err
 	}
-	return path
+	root, err := os.OpenRoot(filepath.Dir(path)) // on Windows, only this lets another run replace the file meanwhile
+	if err == nil {
+		defer root.Close()
+		var data []byte
+		if data, err = root.ReadFile(filepath.Base(path)); err == nil {
+			err = json.Unmarshal(data, &c)
+		}
+		if err != nil {
+			err = fmt.Errorf("%s is not readable (%w); if it is damaged, account logout removes it", path, reason(err))
+		}
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return account{}, nil
+	}
+	return c.Account, err
 }
 
-func loadSavedConfig() (savedConfig, bool, error) {
+// save remembers a session. The password goes along if the user wants that, or did so
+// before for the same account.
+func (l *login) save(sid string, before account) error {
+	c := config{1, account{Email: l.email, SID: sid, UpdatedAt: time.Now().UTC().Format(time.RFC3339)}}
+	if l.keep || before.Password != "" && strings.EqualFold(before.Email, l.email) {
+		c.Account.Password = l.password
+	}
+	data, _ := json.MarshalIndent(c, "", "  ")
 	path, err := configPath()
-	if err != nil {
-		return savedConfig{}, false, err
-	}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return savedConfig{Version: 1}, false, nil
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(path), 0o700)
 	}
 	if err != nil {
-		return savedConfig{}, false, err
+		return err
 	}
-	var cfg savedConfig
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return savedConfig{}, false, err
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
 	}
-	if cfg.Version == 0 {
-		cfg.Version = 1
+	defer root.Close()
+	temporary := ".config-" + encode64(randomBytes(9)) + ".tmp"
+	defer root.Remove(temporary)
+	if err = root.WriteFile(temporary, append(data, '\n'), 0o600); err == nil {
+		err = root.Rename(temporary, filepath.Base(path))
 	}
-	return cfg, true, nil
+	if err != nil {
+		err = fmt.Errorf("%s cannot be replaced: %w", path, err)
+	}
+	return err
 }
 
-func saveSavedConfig(cfg savedConfig) error {
-	if cfg.Version == 0 {
-		cfg.Version = 1
+func forgetAccount(path string) error {
+	left, _ := fs.Glob(os.DirFS(filepath.Dir(path)), ".config-*.tmp") // from a save that was cut short
+	for _, name := range left {
+		if err := os.RemoveAll(filepath.Join(filepath.Dir(path), name)); err != nil {
+			return err
+		}
 	}
-	path, err := configPath()
-	if err != nil {
-		return err
+	err := os.Remove(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		screen.say("No saved MEGA account.")
+		return nil
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+	if err == nil {
+		screen.say("Removed saved account config: %s", path)
 	}
-	st, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("config directory is not a regular directory: %s", dir)
-	}
-	if err := os.Chmod(dir, 0700); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	return os.Chmod(path, 0600)
-}
-
-func saveAccountSession(email, passwordToStore string, sess session) error {
-	cfg, _, err := loadSavedConfig()
-	if err != nil {
-		return err
-	}
-	return saveAccountSessionWithConfig(cfg, email, passwordToStore, sess)
-}
-
-func saveAccountSessionWithConfig(cfg savedConfig, email, passwordToStore string, sess session) error {
-	cfg.Account = savedAccount{
-		Email:     normalizeEmail(email),
-		Password:  passwordToStore,
-		SID:       sess.sid,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-	}
-	return saveSavedConfig(cfg)
-}
-
-// passwordToPersist decides whether the account password stays on disk. A password
-// the user already opted into saving is kept — and refreshed — for the same account,
-// so an ordinary re-login does not silently strip the credential that later
-// unattended runs depend on once the saved session expires. Switching accounts drops
-// the previous account's password, which is what logging in as someone else means.
-func passwordToPersist(cfg savedConfig, email, password string, savePassword, passwordFromConfig bool) string {
-	if savePassword || passwordFromConfig {
-		return password
-	}
-	if cfg.Account.Password != "" && strings.EqualFold(normalizeEmail(email), normalizeEmail(cfg.Account.Email)) {
-		return password
-	}
-	return ""
+	return err
 }

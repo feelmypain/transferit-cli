@@ -2,258 +2,149 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"crypto/aes"
-	"crypto/sha256"
-	"encoding/binary"
-	"reflect"
+	"crypto/rand"
+	"crypto/rsa"
+	"math/big"
 	"slices"
 	"strings"
 	"testing"
 )
 
-func TestGetChunkSizesBoundaries(t *testing.T) {
-	tests := []struct {
-		size int64
-		want []chunkSize
-	}{
-		{0, nil},
-		{1, []chunkSize{{position: 0, size: 1}}},
-		{131072, []chunkSize{{position: 0, size: 131072}}},
-		{131073, []chunkSize{{position: 0, size: 131072}, {position: 131072, size: 1}}},
-		{393216, []chunkSize{{position: 0, size: 131072}, {position: 131072, size: 262144}}},
-	}
-	for _, tt := range tests {
-		got := getChunkSizes(tt.size)
-		if !reflect.DeepEqual(got, tt.want) {
-			t.Fatalf("getChunkSizes(%d) = %+v, want %+v", tt.size, got, tt.want)
+func TestSplit(t *testing.T) {
+	for _, size := range []int64{0, 1, 1<<17 - 1, 1 << 17, 1<<17 + 1, 3 << 17, 1900544, 2 << 20, 9 << 19, 100_000_000} {
+		cuts, starts := split(size), refChunks(size)
+		if cuts[0] != 0 || cuts[len(cuts)-1] != size || len(cuts) < 2 {
+			t.Errorf("%d: %v", size, cuts)
 		}
-	}
-}
-
-func TestAttributeRoundTrip(t *testing.T) {
-	folderKey := []uint32{0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10}
-	attr, err := encryptAttr(map[string]any{"n": "folder-name"}, folderKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name, err := decryptNodeName(attr, b64Encode(wordsToBytes(folderKey)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if name != "folder-name" {
-		t.Fatalf("folder attr name = %q", name)
-	}
-
-	fileKey := []uint32{0x11121314, 0x15161718, 0x191a1b1c, 0x1d1e1f20, 0x21222324, 0x25262728, 0x292a2b2c, 0x2d2e2f30}
-	attr, err = encryptAttr(map[string]any{"n": "file-name.bin"}, fileKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	name, err = decryptNodeName(attr, b64Encode(wordsToBytes(fileKey)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if name != "file-name.bin" {
-		t.Fatalf("file attr name = %q", name)
-	}
-}
-
-func TestZeroLengthFileMetaMACMatchesMEGA(t *testing.T) {
-	ukey := []uint32{0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10, 0x11121314, 0x15161718}
-	// MEGA condenses no chunk MACs at all for an empty file.
-	fileKey, err := buildFileKey(ukey, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fileKey[6] != 0 || fileKey[7] != 0 {
-		t.Fatalf("empty-file meta-MAC = %08x %08x, want 0 0", fileKey[6], fileKey[7])
-	}
-	computed, err := computeFileKeyFromReader(bytes.NewReader(nil), fileKey, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(computed, fileKey) {
-		t.Fatalf("zero-length file failed its own verification: %v vs %v", computed, fileKey)
-	}
-}
-
-func TestChunkMACsMatchEncryptUploadChunk(t *testing.T) {
-	ukey := []uint32{0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10, 0x11121314, 0x15161718}
-	for _, size := range []int{1, 15, 16, 17, 131072, 131073, 393217, 1048576, 3*1024*1024 + 5} {
-		data := make([]byte, size)
-		for i := range data {
-			data[i] = byte((i*37 + 11) & 0xff)
-		}
-		chunks := getChunkSizes(int64(size))
-		want := make([][]byte, 0, len(chunks))
-		for _, ch := range chunks {
-			_, mac, err := encryptUploadChunk(data[ch.position:ch.position+int64(ch.size)], ukey, ch.position)
-			if err != nil {
-				t.Fatal(err)
+		for i, cut := range cuts[1:] {
+			if n := cut - cuts[i]; n > partSize || n == 0 && size > 0 || cut < size && !slices.Contains(starts, cut) {
+				t.Errorf("%d: part %d is %d bytes to %d", size, i, n, cut)
 			}
-			want = append(want, mac)
-		}
-		got, err := chunkMACs(bytes.NewReader(data), ukey, chunks)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("size %d: chunkMACs disagrees with encryptUploadChunk", size)
-		}
-	}
-}
-
-func TestStreamingFileMACMatchesChunkMACs(t *testing.T) {
-	ukey := []uint32{0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10, 0x11121314, 0x15161718}
-	writeSteps := []int{1, 7, 16, 17, 4097, 65537}
-	for _, size := range []int{0, 1, 15, 16, 17, 131072, 131073, 393217, 1048576, 3*1024*1024 + 5} {
-		data := make([]byte, size)
-		for i := range data {
-			data[i] = byte((i*41 + 19) & 0xff)
-		}
-		macs, err := chunkMACs(bytes.NewReader(data), ukey, getChunkSizes(int64(size)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		wantKey, err := buildFileKey(ukey, macs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sm, err := newStreamingFileMAC(wantKey, int64(size))
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Feed data in irregular write sizes that cross AES block, 4 KiB scratch, and chunk boundaries.
-		for off, stepIdx := 0, 0; off < len(data); stepIdx++ {
-			step := writeSteps[stepIdx%len(writeSteps)]
-			end := min(off+step, len(data))
-			if _, err := sm.Write(data[off:end]); err != nil {
-				t.Fatal(err)
+			if next := slices.Index(starts, cut) + 1; cut < size && next < len(starts) && starts[next]-cuts[i] <= partSize {
+				t.Errorf("%d: part %d ends at %d, but could be longer", size, i, cut)
 			}
-			off = end
-		}
-		if err := sm.Verify(wantKey); err != nil {
-			t.Fatalf("size %d: streamingFileMAC failed verification: %v", size, err)
 		}
 	}
 }
 
-func TestEncryptUploadChunkDoesNotMutateInput(t *testing.T) {
-	ukey := []uint32{0x01020304, 0x05060708, 0x090a0b0c, 0x0d0e0f10, 0x11121314, 0x15161718}
-	for _, size := range []int{0, 1, 15, 16, 17, 64} {
-		data := make([]byte, size)
-		for i := range data {
-			data[i] = byte(i + 1)
+// Files of all sizes come out like those of the reference, in one part or in several.
+func TestFileCrypto(t *testing.T) {
+	for _, size := range []int{0, 1, 15, 16, 17, 1 << 17, 1<<17 + 1, 1<<20 + 5, 5_000_001} {
+		secret, nonce := randomBytes(16), randomBytes(8)
+		plain := []byte(sample(size))
+		data, k := slices.Clone(plain), newFileKey(secret, nonce)
+		var macs []byte
+		for cuts := split(int64(size)); len(cuts) > 1; cuts = cuts[1:] {
+			macs = append(macs, k.macs(data[cuts[0]:cuts[1]], cuts[0])...)
+			k.crypt(data[cuts[0]:cuts[1]], cuts[0])
 		}
-		original := append([]byte(nil), data...)
-		if _, _, err := encryptUploadChunk(data, ukey, 0); err != nil {
-			t.Fatal(err)
+		packed := k.pack(macs)
+		k2, n2, mac := refSplit(packed)
+		if !bytes.Equal(k2, secret) || !bytes.Equal(n2, nonce) || !bytes.Equal(mac, refMAC(secret, nonce, plain)) {
+			t.Errorf("%d bytes: wrong node key", size)
 		}
-		if !bytes.Equal(data, original) {
-			t.Fatalf("size %d: encryptUploadChunk mutated its input", size)
+		if refCrypt(secret, nonce, data); !bytes.Equal(data, plain) {
+			t.Errorf("%d bytes: wrong contents", size)
+		}
+		if back, err := unpack(packed); err != nil || !bytes.Equal(back.key, secret) || !bytes.Equal(back.nonce, nonce) {
+			t.Errorf("%d bytes: %v", size, err)
+		}
+	}
+	for _, n := range []int{0, 16, 31, 33} {
+		if _, err := unpack(make([]byte, n)); err == nil {
+			t.Errorf("a key of %d bytes was accepted", n)
 		}
 	}
 }
 
-func TestMalformedCryptoBlocksReturnErrors(t *testing.T) {
-	for _, words := range []int{0, 1, 3, 5, 7, 9} {
-		if _, err := attrAESKey(make([]uint32, words)); err == nil {
-			t.Fatalf("attrAESKey accepted %d words", words)
+func TestAttributes(t *testing.T) {
+	for _, n := range []int{16, 32} {
+		key := randomBytes(n)
+		for _, name := range []string{"x", "a \"quoted\" ünï日本 & <name>", strings.Repeat("long", 100)} {
+			sealed := sealAttributes(map[string]any{"n": name}, key)
+			if got := openName(sealed, encode64(key)); got != name || refName(sealed, key) != name {
+				t.Errorf("%q became %q", name, got)
+			}
+			if got := openName(sealed, encode64(randomBytes(n))); got != "" {
+				t.Errorf("another key gave %q", got)
+			}
 		}
-	}
-	if _, err := decryptWords(make([]uint32, 4), make([]uint32, 3)); err == nil {
-		t.Fatal("decryptWords accepted an incomplete AES block")
 	}
 }
 
-func TestDeriveMegaV1LoginStable(t *testing.T) {
-	key, userHash, err := deriveMegaV1Login("User@Example.COM", "correct horse battery staple")
+func FuzzOpenName(f *testing.F) {
+	f.Add("", "")
+	f.Add(sealAttributes(map[string]any{"n": 5}, make([]byte, 16)), encode64(make([]byte, 16)))
+	f.Add("AAAA", encode64(make([]byte, 32)))
+	f.Fuzz(func(_ *testing.T, attributes, key string) { openName(attributes, key) })
+}
+
+// The website's own code gives these values.
+func TestKnownAnswers(t *testing.T) {
+	for password, want := range map[string][2]string{
+		"correct horse battery staple": {"V9l474LpnqUKsABF6GFNew", "sSgbS6ks0bE"},
+		"pässwörd€ 𝄞, longer than 16":  {"dlXVrEc3s63N3kh5uq8ytw", "HREtSOTIF2s"},
+	} {
+		if key, proof := loginKeyV1("user@example.com", password); encode64(key) != want[0] || proof != want[1] {
+			t.Error("v1:", password, encode64(key), proof)
+		}
+	}
+	key, proof, err := loginKeyV2("hunter2hunter2", encode64([]byte("0123456789abcdef")))
+	if err != nil || encode64(key) != "Bj_WykjLEC8Xqx_hC2mgvw" || proof != "dcotppAiMSUMwRUzgQM_4A" {
+		t.Error("v2:", encode64(key), proof, err)
+	}
+	if token, err := passwordToken("MTIzNDU2Nzg5", "secret"); err != nil || token != "aqkBRcA5d8Dw92o_TB8i8VhrkypZy89IRBGYHHk2yCM" {
+		t.Error("link:", token, err)
+	}
+	if _, _, err := loginKeyV2("x", ""); err == nil {
+		t.Error("no salt was fine")
+	}
+	if _, err := passwordToken("abc", "x"); err == nil {
+		t.Error("a short handle was fine")
+	}
+}
+
+// A session id of 43 bytes follows two zero bytes, or one in old accounts, and may itself
+// begin with a zero.
+func TestSessions(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := b64Encode(wordsToBytes(key)); got != "V9l474LpnqUKsABF6GFNew" {
-		t.Fatalf("v1 password key = %q", got)
-	}
-	if userHash != "sSgbS6ks0bE" {
-		t.Fatalf("v1 user hash = %q", userHash)
-	}
-}
-
-func TestDeriveMegaV2LoginStable(t *testing.T) {
-	key, userHash, err := deriveMegaV2Login("hunter2hunter2", b64Encode([]byte("0123456789abcdef")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := b64Encode(wordsToBytes(key)); got != "Bj_WykjLEC8Xqx_hC2mgvw" {
-		t.Fatalf("v2 password key = %q", got)
-	}
-	if userHash != "dcotppAiMSUMwRUzgQM_4A" {
-		t.Fatalf("v2 user hash = %q", userHash)
-	}
-}
-
-func TestDeriveTransferPasswordStable(t *testing.T) {
-	got, err := deriveTransferPassword("MTIzNDU2Nzg5", "secret")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "aqkBRcA5d8Dw92o_TB8i8VhrkypZy89IRBGYHHk2yCM"
-	if got != want {
-		t.Fatalf("deriveTransferPassword = %q, want %q", got, want)
-	}
-}
-
-func TestGenerateHashcashTokenSatisfiesThreshold(t *testing.T) {
-	token := bytes.Repeat([]byte{0xa7}, 48)
-	// easiness 255 -> threshold ~half the uint32 space, so the search ends quickly
-	challenge := "1:255:1700000000:" + b64Encode(token)
-	solution, err := generateHashcashToken(context.Background(), challenge)
-	if err != nil {
-		t.Fatal(err)
-	}
-	parts := strings.Split(solution, ":")
-	if len(parts) != 3 || parts[0] != "1" || parts[1] != b64Encode(token) {
-		t.Fatalf("solution format = %q", solution)
-	}
-	prefix, err := b64Decode(parts[2])
-	if err != nil || len(prefix) != 4 {
-		t.Fatalf("solution prefix = %q (err %v)", parts[2], err)
-	}
-	buffer := make([]byte, 4+262144*48)
-	copy(buffer, prefix)
-	for i := 0; i < 262144; i++ {
-		copy(buffer[4+i*48:], token)
-	}
-	sum := sha256.Sum256(buffer)
-	hashPrefix := binary.BigEndian.Uint32(sum[:4])
-	threshold := uint64(((255&63)<<1)+1) << uint((255>>6)*7+3)
-	if uint64(hashPrefix) > threshold {
-		t.Fatalf("solution hash prefix %d exceeds threshold %d", hashPrefix, threshold)
-	}
-}
-
-func TestGenerateHashcashTokenBoundsTheSearch(t *testing.T) {
-	original := hashcashMaxAttempts
-	t.Cleanup(func() { hashcashMaxAttempts = original })
-	hashcashMaxAttempts = 8
-
-	token := b64Encode(bytes.Repeat([]byte{0x5c}, 48))
-	// easiness 0 -> threshold 8, i.e. ~1 in 537 million; the budget must run out.
-	if _, err := generateHashcashToken(context.Background(), "1:0:1700000000:"+token); err == nil {
-		t.Fatal("an unsolvable hashcash challenge did not return an error")
-	}
-	for _, challenge := range []string{"1:999:1700000000:" + token, "1:-1:1700000000:" + token} {
-		if _, err := generateHashcashToken(context.Background(), challenge); err == nil {
-			t.Fatalf("out-of-range easiness %q was accepted", challenge)
+	master := randomBytes(16)
+	private := slices.Concat(mpi(key.Primes[0]), mpi(key.Primes[1]), mpi(key.D), make([]byte, 15))
+	sealed := encode64(refECB(master, private[:len(private)&^15]))
+	for _, first := range []byte{0, 1, 255} {
+		sid := append([]byte{first}, randomBytes(42)...)
+		for _, zeros := range []int{1, 2} {
+			if zeros == 1 && first == 0 {
+				continue // looks the same as two
+			}
+			plain := make([]byte, 128)
+			rand.Read(plain[zeros:])
+			copy(plain[zeros:], sid)
+			c := new(big.Int).Exp(new(big.Int).SetBytes(plain), big.NewInt(int64(key.E)), key.N)
+			if got, err := openCSID(encode64(mpi(c)), sealed, master); got != encode64(sid) {
+				t.Errorf("%d zeros before %d: %q, %v", zeros, first, got, err)
+			}
 		}
 	}
-}
-
-func FuzzDecryptNodeNameDoesNotPanic(f *testing.F) {
-	f.Add([]byte("not-an-aes-block"), []byte("short-key"))
-	f.Add(make([]byte, aes.BlockSize), make([]byte, aes.BlockSize))
-	f.Fuzz(func(t *testing.T, attr, key []byte) {
-		_, _ = decryptNodeName(b64Encode(attr), b64Encode(key))
-	})
+	big16 := append([]byte{0xff, 0xff}, make([]byte, 1<<13)...)
+	big16[2] = 0xff
+	for _, bad := range [][]byte{nil, {0}, {0, 8}, make([]byte, 64), slices.Concat(big16, big16, big16)} {
+		if _, err := openCSID(encode64(mpi(big.NewInt(5))), encode64(refECB(master, append(bad, make([]byte, -len(bad)&15)...))), master); err == nil {
+			t.Errorf("a private key of %d bytes was accepted", len(bad))
+		}
+	}
+	check := randomBytes(16)
+	good := slices.Concat(check, make([]byte, 11), refECB(master, check))
+	if got, err := openTSID(encode64(good), master); err != nil || got != encode64(good) {
+		t.Error(got, err)
+	}
+	good[42]++
+	for _, bad := range [][]byte{nil, good, good[:42]} {
+		if _, err := openTSID(encode64(bad), master); err == nil {
+			t.Errorf("a wrong session of %d bytes was accepted", len(bad))
+		}
+	}
 }

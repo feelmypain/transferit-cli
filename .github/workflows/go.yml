@@ -19,11 +19,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            go-version: "1.26.5"
+            go-version: "1.26.12"
           - os: macos-latest
-            go-version: "1.26.5"
+            go-version: "1.26.12"
           - os: windows-latest
-            go-version: "1.26.5"
+            go-version: "1.26.12"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout

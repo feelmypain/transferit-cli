@@ -1,239 +1,261 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
-func TestReadBoundedResponse(t *testing.T) {
-	if got, err := readBoundedResponse(strings.NewReader("1234"), 4); err != nil || string(got) != "1234" {
-		t.Fatalf("bounded response = %q, %v", got, err)
-	}
-	if _, err := readBoundedResponse(strings.NewReader("12345"), 4); err == nil {
-		t.Fatal("oversized response was accepted")
-	}
-}
-
-func TestSanitizeHTTPErrorRedactsSecrets(t *testing.T) {
-	u, err := url.Parse("https://example.test/cs?sid=session-secret&pw=password-secret&x=public")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := sanitizeHTTPError(errors.New("request failed: "+u.String()), u).Error()
-	for _, secret := range []string{"session-secret", "password-secret"} {
-		if strings.Contains(got, secret) {
-			t.Fatalf("sanitized error leaks %q: %s", secret, got)
+func TestFailure(t *testing.T) {
+	for answer, want := range map[string]code{"-9": -9, " -15\n": -15, "-1": -1, "0": 0, "1": 0, "[-9]": 0, "": 0, "-9abc": 0, "-": 0,
+		"-abcdefghijklmnopqrstuvwxyz0123456789": 0, `"-3"`: 0} {
+		if err := failure([]byte(answer)); codeOf(err) != want || (err == nil) != (want == 0) {
+			t.Errorf("%q: %v", answer, err)
 		}
 	}
-	if strings.Contains(got, "/cs") {
-		t.Fatalf("sanitized error leaks request path: %s", got)
-	}
-}
-
-func TestSanitizeHTTPErrorKeepsUnrelatedText(t *testing.T) {
-	u, err := url.Parse("https://example.test/cs/g?x=capability-secret-value&fn=e&pw=password-secret-value")
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := sanitizeHTTPError(errors.New("dial tcp 10.0.0.1:443: connect: connection refused"), u).Error()
-	// A one-character fn= value must not be redacted out of every word in the message.
-	if !strings.Contains(got, "connection refused") {
-		t.Fatalf("short query value shredded the error text: %s", got)
-	}
-	for _, secret := range []string{"capability-secret-value", "password-secret-value"} {
-		if strings.Contains(got, secret) {
-			t.Fatalf("sanitized error leaks %q: %s", secret, got)
+	for _, code := range []code{-3, -4, -18} {
+		if r, ok := failure([]byte(fmt.Sprint(int(code)))).(remoteError); !ok || !r.again {
+			t.Errorf("%v is not tried again", code)
 		}
 	}
-}
-
-func TestNegativeAPICodeParsing(t *testing.T) {
-	if code, ok := negativeAPICode([]byte("-3")); !ok || code != -3 {
-		t.Fatalf("negativeAPICode(-3) = %d, %t; want -3, true", code, ok)
-	}
-	if _, ok := negativeAPICode([]byte("-2giAbbOn7bc_yDzXEg2jCPqHIRHODZ_X1KQ")); ok {
-		t.Fatal("URL-safe upload completion handles starting with '-' must not be treated as API errors")
-	}
-	if _, ok := negativeAPICode([]byte(" -15\n")); !ok {
-		t.Fatal("negativeAPICode should accept whitespace around negative integer errors")
+	if text := code(-9).Error() + code(-99).Error() + code(404).Error(); text != "not found (API error -9)refused (API error -99)Not Found (HTTP 404)" {
+		t.Error(text)
 	}
 }
 
-func TestFirstNegativeArrayCode(t *testing.T) {
-	if code, ok := firstNegativeArrayCode([]byte("[-15]")); !ok || code != -15 {
-		t.Fatalf("firstNegativeArrayCode([-15]) = %d, %t; want -15, true", code, ok)
-	}
-	if _, ok := firstNegativeArrayCode([]byte(`["-2giAbbOn7bc_yDzXEg2jCPqHIRHODZ_X1KQ"]`)); ok {
-		t.Fatal("completion-like strings inside arrays must not be treated as API errors")
-	}
-}
-
-func TestAPICallRetriesNegativeArrayCode(t *testing.T) {
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
-		w.Header().Set("Content-Type", "application/json")
-		if attempts == 1 {
-			_, _ = w.Write([]byte("[-3]"))
-			return
-		}
-		_, _ = w.Write([]byte(`[{"ok":true}]`))
+// Links, session ids and whole error pages have no place in error messages.
+func TestErrorsKeepSecrets(t *testing.T) {
+	status := 403
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "/elsewhere?sid=SECRET")
+		w.WriteHeader(status)
+		fmt.Fprint(w, "<html>SECRET")
 	}))
-	defer server.Close()
-
-	var out []struct {
-		OK bool `json:"ok"`
+	url := s.URL + "/cs?sid=SECRET"
+	for _, status = range []int{204, 302, 307, 403, 404, 416, 429, 500, 509} {
+		resp, err := request(t.Context(), "GET", url, nil)
+		if status == 204 {
+			resp.Body.Close()
+			continue
+		}
+		var r remoteError
+		if !errors.As(err, &r) || r.again != (status == 429 || status == 500) || strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), fmt.Sprint("HTTP ", status)) {
+			t.Errorf("%d: %+v", status, err)
+		}
 	}
-	err := (&apiClient{base: server.URL}).call(context.Background(), []map[string]any{{"a": "t"}}, nil, &out)
-	if err != nil {
-		t.Fatal(err)
+	s.Close()
+	for _, url := range []string{url, "http://no-such-host.invalid/?sid=SECRET", "http://\x7f/?sid=SECRET"} {
+		if _, err := request(t.Context(), "GET", url, nil); err == nil || strings.Contains(err.Error(), "SECRET") {
+			t.Error(err)
+		}
 	}
-	if attempts != 2 {
-		t.Fatalf("attempts = %d, want 2", attempts)
-	}
-	if len(out) != 1 || !out[0].OK {
-		t.Fatalf("out = %+v", out)
-	}
-}
-
-func TestAPICallReturnsNegativeArrayCode(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("[-15]"))
-	}))
-	defer server.Close()
-
-	err := (&apiClient{base: server.URL}).call(context.Background(), []map[string]any{{"a": "t"}}, nil, nil)
-	var apiErr apiError
-	if !errors.As(err, &apiErr) || apiErr.Code != -15 {
-		t.Fatalf("err = %v, want apiError -15", err)
+	secure := httptest.NewUnstartedServer(nil) // nobody vouches for its certificate
+	secure.Config.ErrorLog = log.New(io.Discard, "", 0)
+	secure.StartTLS()
+	defer secure.Close()
+	_, err := request(t.Context(), "GET", secure.URL, nil)
+	if r, ok := err.(remoteError); !ok || r.again || !strings.Contains(err.Error(), "certificate") {
+		t.Error(err)
 	}
 }
 
-func TestAPICallTransportRetryAndQueryImmutability(t *testing.T) {
-	var mu sync.Mutex
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		attempts++
-		attempt := attempts
-		mu.Unlock()
-		if attempt == 1 {
-			if hj, ok := w.(http.Hijacker); ok {
-				conn, _, err := hj.Hijack()
-				if err == nil {
-					conn.Close()
-					return
+func TestRetry(t *testing.T) {
+	again, final, local := remoteError{errors.New("later"), true}, remoteError{errors.New("no"), false}, errors.New("disk")
+	for _, c := range []struct {
+		errs []error
+		want error
+	}{{[]error{nil}, nil}, {[]error{again, again, nil}, nil}, {[]error{again, final, nil}, final}, {[]error{local, nil}, local}} {
+		n := 0
+		err := retry(t.Context(), patience, &gained, func() (bool, error) { n++; return false, c.errs[n-1] })
+		if err != c.want {
+			t.Errorf("%v: %v", c.errs, err)
+		}
+	}
+	ctx, stop := context.WithCancelCause(t.Context())
+	stop(local)
+	if err := retry(ctx, patience, &gained, func() (bool, error) { return false, again }); err != local {
+		t.Error(err)
+	}
+}
+
+// These are the real times, on a clock that moves only while everybody sleeps.
+func TestPatience(t *testing.T) {
+	realTimes(t)
+	for name, c := range map[string]struct {
+		tries    []time.Duration // how long it takes to fail, before it works
+		progress bool
+		gives    time.Duration // when it gives up, or 0
+		quiet    bool          // no need to tell the user
+	}{
+		"three blips":            {make([]time.Duration, 3), false, 0, true},
+		"three minutes":          {make([]time.Duration, 40), false, 0, false},
+		"no end":                 {make([]time.Duration, 1000), false, 5 * time.Minute, false},
+		"a dead connection":      {slices.Repeat([]time.Duration{2 * time.Minute}, 1000), false, 8 * time.Minute, false},
+		"a slow line":            {slices.Repeat([]time.Duration{time.Hour}, 3), false, 0, false},
+		"a line that often ends": {slices.Repeat([]time.Duration{time.Hour}, 1000), true, 0, true},
+		"a computer that slept":  {append([]time.Duration{8 * time.Hour}, make([]time.Duration, 30)...), false, 0, false},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			var errs strings.Builder
+			stderr = &errs
+			screen.complained.Store(0)
+			began, n := time.Now(), 0
+			err := retry(t.Context(), patience, &gained, func() (bool, error) {
+				if n == len(c.tries) {
+					return false, nil
 				}
+				time.Sleep(c.tries[n])
+				n++
+				return c.progress, remoteError{errors.New("line broken"), true}
+			})
+			if took := time.Since(began); (err == nil) != (c.gives == 0) || err != nil && (took < c.gives || took > c.gives+10*time.Second) || (errs.String() == "") != c.quiet {
+				t.Errorf("%s: %v after %v, and the user saw %q", name, err, took, errs.String())
+			}
+		})
+	}
+}
+
+// Another run with the same saved session leaves it free only between two of its requests. This
+// has to be found out even if the line was down before.
+func TestSharedSession(t *testing.T) {
+	realTimes(t)
+	stderr = io.Discard
+	synctest.Test(t, func(t *testing.T) {
+		began := time.Now()
+		for n := range 40 {
+			time.Sleep(time.Second)
+			tries := 0
+			err := retry(t.Context(), patience, &gained, func() (bool, error) {
+				if tries++; tries < 8 {
+					return false, remoteError{errors.New("line broken"), true}
+				}
+				if time.Since(began)%(2600*time.Millisecond) > 50*time.Millisecond {
+					return false, codeBusy.failure()
+				}
+				return false, nil
+			})
+			if err != nil {
+				t.Fatalf("request %d: %v", n, err)
 			}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte("[0]"))
-	}))
-	defer server.Close()
-
-	q := url.Values{"x": {"handle123"}}
-	client := &apiClient{base: server.URL, sid: "secret-sid"}
-	if err := client.call(context.Background(), []map[string]any{{"a": "xi"}}, q, nil); err != nil {
-		t.Fatalf("idempotent call did not recover from transport drop: %v", err)
-	}
-	if q.Get("sid") != "" {
-		t.Fatalf("apiClient.call mutated caller query map: %v", q)
-	}
-
-	mu.Lock()
-	attempts = 0
-	mu.Unlock()
-	if err := client.callOnce(context.Background(), []map[string]any{{"a": "xn"}}, nil, nil); err == nil {
-		t.Fatal("non-idempotent callOnce retried a transport drop")
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if attempts != 1 {
-		t.Fatalf("callOnce attempts = %d, want 1", attempts)
-	}
+	})
 }
 
-func TestPostUploadChunkRetriesTransientStatuses(t *testing.T) {
-	var mu sync.Mutex
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		attempts++
-		attempt := attempts
-		mu.Unlock()
-		switch attempt {
-		case 1:
-			w.WriteHeader(http.StatusBadGateway)
-		case 2:
-			_, _ = w.Write([]byte("-3"))
-		default:
-			_, _ = w.Write([]byte("completion-handle"))
+// deadline is a connection that only remembers how long it may take.
+type deadline struct {
+	net.Conn
+	read, write time.Time
+}
+
+func (d *deadline) SetReadDeadline(at time.Time) error  { d.read = at; return nil }
+func (d *deadline) SetWriteDeadline(at time.Time) error { d.write = at; return nil }
+func (d *deadline) Read([]byte) (int, error)            { return 0, nil }
+func (d *deadline) Write(p []byte) (int, error)         { return len(p), nil }
+
+// The more was sent, the longer the answer may take, even if something else comes first.
+func TestLateAnswer(t *testing.T) {
+	limit(t, time.Minute, 4*time.Minute)
+	d := &deadline{}
+	c := &stallConn{Conn: d}
+	c.Read(nil)
+	for sent, want := range []float64{1, 2, 3, 4, 4} { // minutes, by the MiB sent
+		if sent > 0 {
+			c.Write(make([]byte, 1<<20))
+			if got := time.Until(d.write).Minutes(); got > 1 || got < 0.9 {
+				t.Errorf("sending may take %.1f minutes, not 1", got)
+			}
 		}
-	}))
-	defer server.Close()
-
-	body, err := postUploadChunk(context.Background(), server.URL, 0, []byte("chunk"))
-	if err != nil {
-		t.Fatalf("transient upload failures were not retried: %v", err)
-	}
-	if string(body) != "completion-handle" {
-		t.Fatalf("body = %q", body)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if attempts != 3 {
-		t.Fatalf("attempts = %d, want 3", attempts)
+		for range 2 {
+			if got := time.Until(d.read).Minutes(); got > want || got < want-0.1 {
+				t.Errorf("after %d MiB: %.1f minutes, not %.0f", sent, got, want)
+			}
+			c.Read(nil)
+		}
 	}
 }
 
-func TestPostUploadChunkDoesNotRetryPermanentFailures(t *testing.T) {
-	var mu sync.Mutex
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		attempts++
-		mu.Unlock()
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	defer server.Close()
-
-	if _, err := postUploadChunk(context.Background(), server.URL, 0, []byte("chunk")); err == nil {
-		t.Fatal("a permanent failure was reported as success")
+// Many commands at once share requests, and each gets its own answer.
+func TestBatches(t *testing.T) {
+	s := start(t)
+	s.rtt = 5 * time.Millisecond
+	c := newClient(t.Context(), s.URL, "", 1)
+	var running sync.WaitGroup
+	users := make([]string, 1000)
+	for i := range users {
+		running.Go(func() {
+			if err := c.do(t.Context(), map[string]any{"a": "up", "k": "x", "ts": fmt.Sprint(i)}, &users[i]); err != nil {
+				t.Error(err)
+			}
+		})
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if attempts != 1 {
-		t.Fatalf("attempts = %d, want 1: permanent failures must not be retried", attempts)
+	running.Wait()
+	for i, user := range users {
+		if s.users[user][1] != fmt.Sprint(i) {
+			t.Fatalf("answer %d went to someone else", i)
+		}
+	}
+	if s.count["cs"] > 100 || s.most["cs"] > 1 {
+		t.Errorf("%d requests, %d at once", s.count["cs"], s.most["cs"])
+	}
+	if err := c.do(t.Context(), map[string]any{"a": "us", "user": "nobody"}, nil); codeOf(err) != codeNotFound {
+		t.Error(err)
+	}
+	var number int
+	if err := c.do(t.Context(), map[string]any{"a": "up"}, &number); err == nil {
+		t.Error("a string was a fine number")
 	}
 }
 
-func TestPostUploadChunkStopsWhenThePoolIsCancelled(t *testing.T) {
-	var mu sync.Mutex
-	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		attempts++
-		mu.Unlock()
-		w.WriteHeader(http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, err := postUploadChunk(ctx, server.URL, 0, []byte("chunk")); err == nil {
-		t.Fatal("expected an error once the worker pool is cancelled")
+// Nobody reads a reply that is longer than any real one, so it cannot fill the memory.
+func TestLongReply(t *testing.T) {
+	s := start(t)
+	defer func(limit int64) { maxReply = limit }(maxReply)
+	maxReply = 1000
+	s.fault = func(_ string, n int, _ string) *fault {
+		if n == 1 {
+			return &fault{edit: func(answer []byte) []byte { return append(bytes.Repeat([]byte(" "), 1000), answer...) }}
+		}
+		return nil
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	// A sibling's failure must not make every worker walk the whole backoff ladder.
-	if attempts > 1 {
-		t.Fatalf("attempts = %d, want at most 1 after cancellation", attempts)
+	if _, err := guestSession(t.Context()); err != nil || s.count["cs"] != 3 {
+		t.Errorf("%v after %d requests", err, s.count["cs"])
+	}
+}
+
+func TestProofOfWork(t *testing.T) {
+	s := start(t)
+	s.challenge = "1:192:1700000000:" + base64.RawURLEncoding.EncodeToString(randomBytes(48))
+	if _, err := guestSession(t.Context()); err != nil {
+		t.Error(err)
+	}
+	for _, challenge := range []string{"", "1:2", "2:192:0:" + strings.Repeat("A", 64), "1:192:0:AAAA", "1:256:0:" + strings.Repeat("A", 64), "1:x:0:" + strings.Repeat("A", 64)} {
+		if _, err := solve(t.Context(), challenge); err == nil {
+			t.Errorf("%q was solved", challenge)
+		}
+	}
+	tries := proofTries
+	proofTries = 8
+	_, err := solve(t.Context(), "1:0:0:"+strings.Repeat("A", 64))
+	proofTries = tries
+	if err == nil || !strings.Contains(err.Error(), "impossibly hard") {
+		t.Error("the end of the search gave", err)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer stop()
+	if _, err := solve(ctx, "1:0:0:"+strings.Repeat("A", 64)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Error("the hardest challenge gave", err)
 	}
 }

@@ -2,328 +2,402 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
-type apiClient struct {
-	base string
-	sid  string
-	seq  atomic.Uint64
+const (
+	connections    = 16 // more than this makes the storage servers refuse handshakes
+	connectTimeout = 30 * time.Second
+)
+
+var (
+	stallTimeout = 2 * time.Minute
+	patience     = 5 * time.Minute // long enough to restart a router
+	firstPause   = 250 * time.Millisecond
+	proofTries   = 1 << 14        // an honest challenge needs far fewer
+	maxReply     = int64(1 << 30) // a listing takes some 180 bytes per file
+)
+
+// remoteError is a failure on the other side: the network or a server. Local
+// failures never have this type, so nothing waits for a full disk to recover.
+type remoteError struct {
+	error
+	again bool // the same request may work if it is repeated
 }
 
-type apiError struct {
-	Code int
-	Body string
-}
+func (e remoteError) Unwrap() error { return e.error }
 
-func (e apiError) Error() string {
-	if e.Body != "" {
-		return fmt.Sprintf("API error %d: %s", e.Code, e.Body)
+// remote wraps a network error. It drops the URL Go puts in the text, because our
+// URLs hold session ids, password tokens and private links.
+func remote(err error) error {
+	if err == nil {
+		return nil
 	}
-	return fmt.Sprintf("API error %d", e.Code)
+	var u *url.Error
+	if errors.As(err, &u) {
+		err = u.Err
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		err = errors.New("the connection was cut off")
+	}
+	var untrusted *tls.CertificateVerificationError
+	return remoteError{err, !errors.As(err, &untrusted)}
 }
 
-// call sends an idempotent /cs command, retrying transient HTTP statuses, API
-// codes (-3/-4), hashcash challenges, and transport failures.
-func (c *apiClient) call(ctx context.Context, payload any, query url.Values, out any) error {
-	return c.doCall(ctx, payload, query, out, true)
-}
-
-// callOnce sends a non-idempotent /cs command (such as creating a transfer or
-// publishing a node): it still retries explicit transient API/HTTP responses and
-// hashcash challenges, but does not retry ambiguous transport errors that could
-// duplicate a server-side creation.
-func (c *apiClient) callOnce(ctx context.Context, payload any, query url.Values, out any) error {
-	return c.doCall(ctx, payload, query, out, false)
-}
-
-func (c *apiClient) doCall(ctx context.Context, payload any, query url.Values, out any, retryTransport bool) error {
-	seq := c.seq.Add(1)
-	u := fmt.Sprintf("%s/cs?id=%d", c.base, time.Now().UnixMilli()+int64(seq))
-	var q url.Values
-	if len(query) > 0 || c.sid != "" {
-		q = make(url.Values, len(query)+1)
-		for k, vals := range query {
-			q[k] = append([]string(nil), vals...)
+// temporary reports whether time may cure err, even if someone has already waited in vain.
+func temporary(err error) bool {
+	for r := (remoteError{}); errors.As(err, &r); err = r.error {
+		if r.again {
+			return true
 		}
-		if c.sid != "" {
-			q.Set("sid", c.sid)
-		}
-		u += "&" + q.Encode()
 	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return err
+	return false
+}
+
+// refused reports whether a storage server turned a request down for good, which a
+// fresh URL may cure.
+func refused(err error) bool {
+	var r remoteError
+	return errors.As(err, &r) && !r.again && codeOf(err) != codeQuota
+}
+
+// code is an HTTP status, or an error number from the API, which is negative.
+type code int
+
+const (
+	codeBusy       code = -3
+	codeWrongMFA   code = -5
+	codeNotFound   code = -9
+	codePassword   code = -14
+	codeBadSession code = -15
+	codeNeedsMFA   code = -26
+	codeQuota      code = 509
+)
+
+var codeText = map[code]string{
+	-1: "internal server error", -2: "invalid request", codeBusy: "server busy", -4: "too many requests",
+	codeWrongMFA: "request failed", -6: "too many attempts, try again later", -8: "expired",
+	codeNotFound: "not found", -11: "access denied", -13: "registration not finished",
+	codePassword: "wrong or missing password", codeBadSession: "session no longer valid", -16: "blocked",
+	-17: "over quota", -18: "temporarily unavailable", codeNeedsMFA: "two-factor code needed",
+	codeQuota: "the transfer quota of this network is used up, try again later",
+}
+
+func (c code) Error() string {
+	if c > 0 {
+		return fmt.Sprintf("%s (HTTP %d)", cmp.Or(codeText[c], http.StatusText(int(c)), "refused"), int(c))
 	}
-	hashcash := ""
-	for attempt := 0; attempt < 6; attempt++ {
-		if err := ctx.Err(); err != nil {
+	return fmt.Sprintf("%s (API error %d)", cmp.Or(codeText[c], "refused"), int(c))
+}
+
+func (c code) failure() error {
+	return remoteError{c, c == codeBusy || c == -4 || c == -18 || c == 408 || c == 429 || c >= 500 && c != codeQuota}
+}
+
+// codeOf returns the code in err, or 0.
+func codeOf(err error) (c code) {
+	errors.As(err, &c)
+	return c
+}
+
+// failure reports whether an answer is an error number. A handle can start with "-"
+// too, so the whole answer has to be a number.
+func failure(answer []byte) error {
+	n, err := strconv.Atoi(string(bytes.TrimSpace(answer)))
+	if err != nil || n >= 0 {
+		return nil
+	}
+	return code(n).failure()
+}
+
+// gained counts the bytes that this run has put in place, wherever that is.
+var gained atomic.Int64
+
+// retry repeats op until it succeeds or fails for good. It gives up when it has waited for
+// progress longer than limit. What others achieve, which moved counts, is progress as well.
+// One try counts for a third of patience at most: on a slow line it may take long, and the
+// computer may sleep in the meantime.
+func retry(ctx context.Context, limit time.Duration, moved *atomic.Int64, op func() (progress bool, err error)) error {
+	pause, waited, last, before := firstPause, time.Duration(0), time.Now(), moved.Load()
+	for ctx.Err() == nil {
+		progress, err := op()
+		var r remoteError
+		if err == nil || !errors.As(err, &r) || !r.again {
 			return err
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, apiRequestTimeout)
-		req, err := http.NewRequestWithContext(reqCtx, "POST", u, bytes.NewReader(body))
-		if err != nil {
-			cancel()
-			return err
+		waited += min(time.Since(last), patience/3)
+		last = time.Now()
+		if progress {
+			pause, waited = firstPause, 0
 		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("User-Agent", "Mozilla/5.0")
-		if hashcash != "" {
-			req.Header.Set("X-Hashcash", hashcash)
+		if now := moved.Load(); now > before {
+			before, waited = now, 0
 		}
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			cancel()
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			sanitized := sanitizeHTTPError(err, req.URL)
-			if retryTransport && attempt < 5 {
-				if sleepErr := sleepWithContext(ctx, apiRetryDelay(attempt)); sleepErr != nil {
-					return sleepErr
-				}
-				continue
-			}
-			return sanitized
+		if waited > limit {
+			return remoteError{err, false}
 		}
-		resBody, readErr := readBoundedResponse(resp.Body, maxAPIResponseSize)
-		resp.Body.Close()
-		cancel()
-		if readErr != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if retryTransport && attempt < 5 {
-				if sleepErr := sleepWithContext(ctx, apiRetryDelay(attempt)); sleepErr != nil {
-					return sleepErr
-				}
-				continue
-			}
-			return readErr
+		if waited > 2*time.Second && ctx.Err() == nil {
+			screen.trouble(err)
 		}
+		if codeOf(err) == codeBusy { // maybe with another run, which leaves the session free for moments only
+			pause = firstPause
+		}
+		select {
+		case <-time.After(pause/2 + rand.N(pause)):
+		case <-ctx.Done():
+		}
+		pause = min(2*pause, patience/60)
+	}
+	return context.Cause(ctx)
+}
 
-		if resp.StatusCode == http.StatusPaymentRequired {
-			challenge := resp.Header.Get("X-Hashcash")
-			if challenge != "" {
-				hashcash, err = generateHashcashToken(ctx, challenge)
-				if err != nil {
-					return err
-				}
-				continue
-			}
-		}
+// stallConn gives up on a connection that has moved nothing for stallTimeout,
+// however long the whole request takes. Slow links are fine, dead ones are not.
+type stallConn struct {
+	net.Conn
+	due atomic.Int64 // the answer is not late before this time, in Unix nanoseconds
+}
 
-		if isTransientHTTPStatus(resp.StatusCode) && attempt < 5 {
-			if sleepErr := sleepWithContext(ctx, apiRetryDelay(attempt)); sleepErr != nil {
-				return sleepErr
-			}
-			continue
-		}
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("API HTTP %s: %s", resp.Status, strings.TrimSpace(string(resBody)))
-		}
-		if challenge, ok := hashcashChallengeFromBody(resBody); ok {
-			hashcash, err = generateHashcashToken(ctx, challenge)
+func (c *stallConn) Read(p []byte) (int, error) {
+	c.SetReadDeadline(time.Unix(0, max(c.due.Load(), time.Now().Add(stallTimeout).UnixNano())))
+	return c.Conn.Read(p)
+}
+
+// Write allows more time for the answer the more it sends, up to patience, because on a
+// slow line most of that may still wait in some buffer on the way.
+func (c *stallConn) Write(p []byte) (int, error) {
+	now := time.Now()
+	late := now.Add(stallTimeout)
+	due := max(c.due.Load(), late.UnixNano()) + int64(len(p))*int64(stallTimeout)>>20
+	c.due.Store(min(due, now.Add(patience).UnixNano()))
+	c.SetReadDeadline(time.Unix(0, c.due.Load()))
+	c.SetWriteDeadline(late)
+	return c.Conn.Write(p)
+}
+
+var httpClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			conn, err := (&net.Dialer{Timeout: connectTimeout}).DialContext(ctx, network, address)
 			if err != nil {
-				return err
-			}
-			continue
-		}
-		if code, ok := negativeAPICode(resBody); ok {
-			if isTransientAPICode(code) && attempt < 5 {
-				if sleepErr := sleepWithContext(ctx, apiRetryDelay(attempt)); sleepErr != nil {
-					return sleepErr
-				}
-				continue
-			}
-			return apiError{Code: code, Body: strings.TrimSpace(string(resBody))}
-		}
-		if code, ok := firstNegativeArrayCode(resBody); ok {
-			if isTransientAPICode(code) && attempt < 5 {
-				if sleepErr := sleepWithContext(ctx, apiRetryDelay(attempt)); sleepErr != nil {
-					return sleepErr
-				}
-				continue
-			}
-			return apiError{Code: code, Body: strings.TrimSpace(string(resBody))}
-		}
-		if out == nil {
-			return nil
-		}
-		return json.Unmarshal(resBody, out)
-	}
-	return errors.New("API hashcash challenge did not resolve after retries")
-}
-
-// postUploadChunk retries transient failures instead of letting one blip cancel the
-// worker pool and discard a multi-gigabyte upload that cannot be resumed. Chunk POSTs
-// are addressed by byte offset and idempotent, so re-posting is safe — including the
-// final chunk, which returns the completion handle again.
-func postUploadChunk(parent context.Context, uploadURL string, offset int64, data []byte) ([]byte, error) {
-	var lastErr error
-	for attempt := 0; attempt < uploadChunkAttempts; attempt++ {
-		if attempt > 0 {
-			if err := sleepWithContext(parent, apiRetryDelay(attempt-1)); err != nil {
 				return nil, err
 			}
-		}
-		body, retryable, err := postUploadChunkOnce(parent, uploadURL, offset, data)
-		if err == nil {
-			return body, nil
-		}
-		lastErr = err
-		// A sibling worker's failure cancels parent; do not burn the backoff ladder.
-		if !retryable || parent.Err() != nil {
-			return nil, err
-		}
-	}
-	return nil, lastErr
+			return &stallConn{Conn: conn}, nil
+		},
+		TLSHandshakeTimeout: connectTimeout,
+		MaxConnsPerHost:     connections,
+		MaxIdleConnsPerHost: connections,
+	},
+	// Every URL here comes straight from the API, so a redirect is a fault.
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// postUploadChunkOnce reports whether the failure it returns is worth retrying. The
-// per-attempt timeout lives here rather than around the whole loop so a stalled
-// connection that burns the full budget still leaves room for another attempt.
-func postUploadChunkOnce(parent context.Context, uploadURL string, offset int64, data []byte) ([]byte, bool, error) {
-	ctx, cancel := context.WithTimeout(parent, uploadChunkTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/%d", uploadURL, offset), bytes.NewReader(data))
+// challenge is a demand for proof of work, which the API makes before some logins.
+type challenge string
+
+func (challenge) Error() string { return "the server wants a proof of work" }
+
+// request sends one HTTP request. Any status but success is an error.
+func request(ctx context.Context, method, url string, body []byte, header ...string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
-		return nil, false, err
+		return nil, remote(err)
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0")
+	for i := 0; i < len(header); i += 2 {
+		req.Header.Set(header[i], header[i+1])
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, parent.Err() == nil, sanitizeHTTPError(err, req.URL)
+		return nil, remote(err)
 	}
-	defer resp.Body.Close()
-	body, err := readBoundedResponse(resp.Body, maxUploadResponseSize)
-	if err != nil {
-		return nil, parent.Err() == nil, err
+	if resp.StatusCode/100 == 2 {
+		return resp, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, isTransientHTTPStatus(resp.StatusCode), fmt.Errorf("upload HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusPaymentRequired { // paid in work, not money
+		return nil, remoteError{challenge(resp.Header.Get("X-Hashcash")), true}
 	}
-	if code, ok := negativeAPICode(body); ok {
-		return nil, isTransientAPICode(code), apiError{Code: code, Body: strings.TrimSpace(string(body))}
-	}
-	return body, false, nil
+	return nil, code(resp.StatusCode).failure()
 }
 
-func newHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = (&net.Dialer{
-		Timeout:   connectionSetupTimeout,
-		KeepAlive: 30 * time.Second,
-	}).DialContext
-	transport.TLSHandshakeTimeout = connectionSetupTimeout
-	transport.ResponseHeaderTimeout = responseHeaderTimeout
-	// DefaultTransport pools only 2 idle connections per host, so parallel upload
-	// workers would re-handshake on every chunk. Match the --upload-workers ceiling.
-	transport.MaxIdleConnsPerHost = 16
-	return &http.Client{Transport: transport}
-}
-
-func readBoundedResponse(r io.Reader, limit int64) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+// post sends data and returns the whole answer, unless that is an error number.
+func post(ctx context.Context, url string, data []byte, header ...string) ([]byte, error) {
+	resp, err := request(ctx, "POST", url, data, header...)
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(body)) > limit {
-		return nil, fmt.Errorf("HTTP response exceeds %d bytes", limit)
+	defer resp.Body.Close()
+	answer, err := io.ReadAll(io.LimitReader(resp.Body, maxReply))
+	if err != nil {
+		return nil, remote(err)
 	}
-	return body, nil
+	return answer, failure(answer)
 }
 
-func sanitizeHTTPError(err error, requestURL *url.URL) error {
-	detail := err.Error()
-	safeTarget := requestURL.Scheme + "://" + requestURL.Host
-	detail = strings.ReplaceAll(detail, requestURL.String(), safeTarget)
-	query := requestURL.Query()
-	for _, values := range query {
-		for _, value := range values {
-			// Short values (a one-character file name in fn=, say) match everywhere
-			// and would shred the surrounding message. Every secret carried here —
-			// sid, pw, and the capability-bearing x — is far longer than this.
-			if len(value) < 8 {
-				continue
+// client sends commands to one API host. Commands that arrive while a request is
+// under way travel together in the next one, so thousands of small steps need only
+// a few round trips.
+type client struct {
+	host, query string // query starts with "&"
+	batch       int    // most commands in one request
+	queue       chan *call
+}
+
+type call struct {
+	command any
+	answer  json.RawMessage
+	err     error
+	done    chan struct{} // closes when answer or err is there
+}
+
+// background lets a run wait until nothing of what it has started goes on. It is a pointer
+// because testing/synctest does not know other global ones.
+var background = new(sync.WaitGroup)
+
+// newClient starts a client that works until ctx is done. A session takes one request at a
+// time, so only a client without one may use several lanes.
+func newClient(ctx context.Context, host, query string, width int) *client {
+	c := &client{host, query, filesAtOnce / width, make(chan *call)}
+	for range width {
+		background.Go(func() { c.lane(ctx) })
+	}
+	return c
+}
+
+// do runs one command and stores what the server says in answer. If that is nil, the server
+// has to say a number.
+func (c *client) do(ctx context.Context, command, answer any) error {
+	return retry(ctx, patience, &gained, func() (bool, error) { return false, c.once(ctx, command, answer) })
+}
+
+// once is do without waiting for a server that is too busy to answer this command.
+func (c *client) once(ctx context.Context, command, answer any) error {
+	if answer == nil {
+		answer = new(int)
+	}
+	k := &call{command: command, done: make(chan struct{})}
+	for queue := c.queue; ; queue = nil { // once queued, only the result matters
+		select {
+		case queue <- k:
+		case <-k.done:
+			if k.err == nil && json.Unmarshal(k.answer, answer) != nil {
+				k.err = remoteError{errors.New("unexpected answer from the API"), false}
 			}
-			detail = strings.ReplaceAll(detail, value, "[redacted]")
-			if escaped := url.QueryEscape(value); escaped != value {
-				detail = strings.ReplaceAll(detail, escaped, "[redacted]")
-			}
+			return k.err
+		case <-ctx.Done():
+			return context.Cause(ctx)
 		}
 	}
-	return errors.New(detail)
 }
 
-func rawList(raw []json.RawMessage) string {
-	b, _ := json.Marshal(raw)
-	return string(b)
-}
-
-func negativeAPICode(body []byte) (int, bool) {
-	s := strings.TrimSpace(string(body))
-	if s == "" || !strings.HasPrefix(s, "-") {
-		return 0, false
-	}
-	code, err := strconv.Atoi(s)
-	return code, err == nil
-}
-
-func firstNegativeArrayCode(body []byte) (int, bool) {
-	var raw []json.RawMessage
-	if err := json.Unmarshal(body, &raw); err != nil || len(raw) == 0 {
-		return 0, false
-	}
-	return negativeAPICode(raw[0])
-}
-
-func isInvalidSessionError(err error) bool {
-	var apiErr apiError
-	return errors.As(err, &apiErr) && apiErr.Code == -15
-}
-
-func isTransientAPICode(code int) bool {
-	return code == -3 || code == -4
-}
-
-func isTransientHTTPStatus(status int) bool {
-	switch status {
-	case http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
+func (c *client) lane(ctx context.Context) {
+	for {
+		var calls []*call
+		select {
+		case k := <-c.queue:
+			calls = append(calls, k)
+		case <-ctx.Done():
+			return
+		}
+		time.Sleep(time.Millisecond) // let others join
+		for waiting := true; waiting && len(calls) < c.batch; {
+			select {
+			case k := <-c.queue:
+				calls = append(calls, k)
+			default:
+				waiting = false
+			}
+		}
+		c.send(ctx, calls)
 	}
 }
 
-func apiRetryDelay(attempt int) time.Duration {
-	if attempt < 0 {
-		attempt = 0
+// send delivers calls and answers each of them. A lost reply is fetched again under the
+// same id, which the server recognizes, so nothing happens twice. Ids are random because
+// two runs may share a saved session.
+func (c *client) send(ctx context.Context, calls []*call) {
+	commands := make([]any, len(calls))
+	for i, k := range calls {
+		commands[i] = k.command
 	}
-	if attempt > 5 {
-		attempt = 5
+	body, _ := json.Marshal(commands)
+	url := fmt.Sprintf("%s/cs?id=%d%s", c.host, rand.Int64N(1<<53), c.query)
+	var answers []json.RawMessage
+	var proof []string
+	err := retry(ctx, patience, &gained, func() (bool, error) {
+		reply, err := post(ctx, url, body, proof...)
+		var work challenge
+		if errors.As(err, &work) {
+			solved, unsolved := solve(ctx, string(work))
+			proof = []string{"X-Hashcash", solved}
+			return false, cmp.Or(unsolved, err)
+		}
+		if err == nil && (json.Unmarshal(reply, &answers) != nil || len(answers) != len(calls)) {
+			err = remoteError{errors.New("unexpected reply from the API"), true}
+		}
+		return false, err
+	})
+	for i, k := range calls {
+		if k.err = err; err == nil {
+			k.answer, k.err = answers[i], failure(answers[i])
+		}
+		close(k.done)
 	}
-	return time.Duration(250*(1<<attempt)) * time.Millisecond
 }
 
-func sleepWithContext(ctx context.Context, d time.Duration) error {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
+type solution []byte
+
+func (solution) Error() string { return "solved" }
+
+// solve does the work a "1:easiness:time:token" challenge asks for: it finds four
+// bytes that, followed by the token 262144 times, hash to a small enough number.
+func solve(ctx context.Context, challenge string) (string, error) {
+	field := append(strings.Split(challenge, ":"), "", "", "")
+	easiness, err := strconv.ParseUint(field[1], 10, 8)
+	token, badToken := decode64(field[3])
+	if field[0] != "1" || err != nil || badToken != nil || len(token) < 48 {
+		return "", remoteError{fmt.Errorf("the server asked for an unknown kind of proof of work: %q", challenge), false}
+	}
+	limit := uint32((easiness&63)*2+1) << ((easiness>>6)*7 + 3)
+	block := bytes.Repeat(token[:48], 4096)
+	err = each(ctx, proofTries, runtime.NumCPU(), one, func(_ context.Context, i int) error {
+		prefix := binary.LittleEndian.AppendUint32(nil, uint32(i))
+		h := sha256.New()
+		h.Write(prefix)
+		for range 262144 / 4096 {
+			h.Write(block)
+		}
+		if binary.BigEndian.Uint32(h.Sum(nil)) <= limit {
+			return solution(prefix)
+		}
 		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	})
+	var found solution
+	if errors.As(err, &found) {
+		return "1:" + field[3] + ":" + encode64(found), nil
 	}
+	if err == nil {
+		err = remoteError{errors.New("the server asked for an impossibly hard proof of work"), false}
+	}
+	return "", err
 }

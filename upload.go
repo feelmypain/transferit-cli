@@ -1,225 +1,274 @@
 package main
 
 import (
+	"bytes"
+	"cmp"
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
+	"io/fs"
+	"net/url"
 	"os"
-	pathpkg "path"
+	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 func runUpload(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("upload", flag.ContinueOnError)
-	title := fs.String("title", "", "transfer title")
-	message := fs.String("message", "", "message")
-	from := fs.String("from", "", "sender email")
-	password := fs.String("password", "", "link password")
-	expire := fs.Int("expire", 90, "expiry in days: 90, 30, 7, or 0")
-	to := fs.String("to", "", "comma-separated recipient emails")
-	sendAt := fs.String("send-at", "", "scheduled send time, Unix seconds or RFC3339")
-	useAccount := fs.Bool("account", false, "use saved/logged-in MEGA account session")
-	accountEmail := fs.String("account-email", "", "MEGA account email for one-shot login")
-	accountPassword := fs.String("account-password", "", "MEGA account password for one-shot login")
-	accountMFA := fs.String("account-mfa", "", "MEGA account two-factor code")
-	saveAccountPassword := fs.Bool("save-account-password", false, "save account password when logging in during upload")
-	uploadWorkers := fs.Int("upload-workers", 4, "parallel upload chunk workers")
-	if err := fs.Parse(reorderFlagsFirst(fs, args)); err != nil {
-		return err
-	}
-	if fs.NArg() < 1 {
-		return errors.New("upload requires at least one file")
-	}
-	if *expire != 0 && *expire != 7 && *expire != 30 && *expire != 90 {
-		return errors.New("--expire must be one of 0, 7, 30, or 90")
-	}
-	if *uploadWorkers < 1 || *uploadWorkers > 16 {
-		return errors.New("--upload-workers must be between 1 and 16")
-	}
-	recipients := splitEmails(*to)
-	schedule, err := parseSchedule(*sendAt)
+	o, err := uploadOptions(args)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(*sendAt) != "" && len(recipients) == 0 {
-		return errors.New("--send-at requires at least one --to recipient")
-	}
-	if strings.TrimSpace(*sendAt) != "" && schedule <= time.Now().Unix() {
-		return errors.New("--send-at must be in the future")
-	}
-
-	paths := fs.Args()
-	items, err := collectUploadItems(paths)
+	top := &item{ready: make(chan struct{})}
+	items, err := collect(ctx, o.paths, top)
 	if err != nil {
 		return err
 	}
-
-	name := strings.TrimSpace(*title)
-	if name == "" {
-		if len(paths) == 1 {
-			absolute, err := filepath.Abs(paths[0])
-			if err != nil {
-				return err
-			}
-			name = filepath.Base(absolute)
-		} else {
-			name = "Transfer.it " + time.Now().UTC().Format("2006-01-02 15:04:05")
-		}
+	if o.title == "" && len(o.paths) == 1 {
+		o.title = strings.ToValidUTF8(items[0].rel[:min(len(items[0].rel), maxShort)], "")
 	}
-
-	sess, sessionLabel, err := resolveUploadSession(ctx, *useAccount, strings.TrimSpace(*accountEmail), *accountPassword, strings.TrimSpace(*accountMFA), *saveAccountPassword)
+	if o.title == "" {
+		o.title = "Transfer.it " + time.Now().UTC().Format(time.DateTime)
+	}
+	t, err := o.begin(ctx, top)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Using %s.\n", sessionLabel)
-	tapi := &apiClient{base: transferAPI, sid: sess.sid}
-
-	root, xh, err := createTransfer(ctx, tapi, name)
-	if err != nil && *useAccount && isInvalidSessionError(err) {
-		fmt.Println("Saved account session was rejected; refreshing MEGA login...")
-		sess, sessionLabel, err = refreshAccountSession(ctx, strings.TrimSpace(*accountEmail), *accountPassword, strings.TrimSpace(*accountMFA), *saveAccountPassword)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("Using %s.\n", sessionLabel)
-		tapi = &apiClient{base: transferAPI, sid: sess.sid}
-		root, xh, err = createTransfer(ctx, tapi, name)
+	if err = o.apply(ctx, t); err == nil {
+		err = t.fill(ctx, items)
+	}
+	var queued, problems []string
+	if err == nil {
+		queued, problems = t.mail(ctx, o.to, o.at)
+		err = context.Cause(ctx)
 	}
 	if err != nil {
+		if left := t.finish("xd", 10*time.Second); left != nil {
+			screen.warn("The unfinished transfer could not be deleted: %v", left)
+		}
 		return err
 	}
-	fmt.Printf("Transfer created: https://transfer.it/t/%s\n", xh)
-
-	folderHandles, err := createRemoteFolders(ctx, tapi, root, items)
-	if err != nil {
-		return err
-	}
-
-	results := make([]uploadResult, 0, len(items))
-	for _, item := range items {
-		if item.IsDir {
-			continue
+	link := "https://transfer.it/t/" + t.xh
+	if err := t.finish("xc", 2*patience); err != nil {
+		problems = append(problems, fmt.Sprintf("%s may not work yet: %v", link, err))
+	} else {
+		if err := screen.say("Link: %s", link); err != nil { // the disk may be full
+			problems = append(problems, fmt.Sprintf("its link %s could not be printed: %v", link, err))
 		}
-		parentRel := pathpkg.Dir(item.Rel)
-		if parentRel == "." {
-			parentRel = ""
-		}
-		parent := folderHandles[parentRel]
-		if parent == "" {
-			return fmt.Errorf("missing remote parent folder for %s", item.Rel)
-		}
-		res, err := uploadFile(ctx, tapi, parent, item.Source, pathpkg.Base(item.Rel), item.Rel, *uploadWorkers)
-		if err != nil {
-			return err
-		}
-		results = append(results, res)
-	}
-
-	if err := setTransferOptions(ctx, tapi, xh, transferOptions{
-		Title:    name,
-		Message:  strings.TrimSpace(*message),
-		From:     strings.TrimSpace(*from),
-		Password: strings.TrimSpace(*password),
-		Expire:   *expire,
-	}); err != nil {
-		return err
-	}
-
-	if len(recipients) > 0 {
-		if schedule != 0 && schedule <= time.Now().Unix() {
-			return errors.New("--send-at elapsed before the upload completed")
-		}
-		for _, email := range recipients {
-			if err := setTransferRecipient(ctx, tapi, xh, email, schedule); err != nil {
-				return err
-			}
+		if len(queued) > 0 {
+			screen.say("Recipients queued: %s", strings.Join(queued, ", "))
 		}
 	}
-
-	if err := closeTransfer(ctx, tapi, xh); err != nil {
-		return err
-	}
-
-	fmt.Println()
-	fmt.Printf("Link: https://transfer.it/t/%s\n", xh)
-	for _, res := range results {
-		fmt.Printf("Uploaded: %s (%d bytes, node %s)\n", res.Path, res.Size, res.Handle)
-	}
-	if len(recipients) > 0 {
-		fmt.Printf("Recipients queued: %s\n", strings.Join(recipients, ", "))
+	if len(problems) > 0 {
+		return errors.New("the upload has finished, but " + strings.Join(problems, "; "))
 	}
 	return nil
 }
 
-func collectUploadItems(paths []string) ([]uploadItem, error) {
-	var items []uploadItem
-	seen := map[string]bool{}
-	for _, input := range paths {
-		clean := filepath.Clean(input)
-		st, err := os.Lstat(clean)
-		if err != nil {
-			return nil, err
-		}
-		if st.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("symlink is not supported: %s", input)
-		}
-		if !st.IsDir() {
-			if !st.Mode().IsRegular() {
-				return nil, fmt.Errorf("not a regular file: %s", input)
-			}
-			rel := filepath.Base(clean)
-			if seen[rel] {
-				return nil, fmt.Errorf("duplicate upload path %q", rel)
-			}
-			seen[rel] = true
-			items = append(items, uploadItem{Source: clean, Rel: rel, Size: st.Size()})
-			continue
-		}
+// The server takes no more bytes than these. It calls a longer title invalid, and says for
+// ever that it is busy if anything else is longer.
+const (
+	maxShort   = 254 // in a title or an address
+	maxMessage = 16 << 10
+)
 
-		absolute, err := filepath.Abs(clean)
+// options is what the user wants from an upload.
+type options struct {
+	paths                          []string
+	title, message, from, password string
+	expire                         int      // days, or 0 to leave it to the server
+	to                             []string // who gets the link by mail
+	at                             int64    // when, in Unix seconds, or 0 for at once
+	account                        bool     // instead of a guest session
+	who                            login
+	workers                        int // parts of a file to send at once
+}
+
+func uploadOptions(args []string) (o options, err error) {
+	flags := flag.NewFlagSet("upload", flag.ContinueOnError)
+	flags.StringVar(&o.title, "title", "", "")
+	flags.StringVar(&o.message, "message", "", "")
+	flags.StringVar(&o.from, "from", "", "")
+	flags.Func("password", "", func(text string) error {
+		if o.password = strings.TrimSpace(text); o.password == "" {
+			return errors.New("it is empty") // an unset variable in a script must not open a link to all
+		}
+		return nil
+	})
+	flags.IntVar(&o.expire, "expire", 90, "")
+	flags.Func("to", "", o.mailTo)
+	flags.Func("send-at", "", o.sendAt)
+	flags.BoolVar(&o.account, "account", false, "")
+	flags.StringVar(&o.who.email, "account-email", "", "")
+	flags.StringVar(&o.who.password, "account-password", "", "")
+	flags.StringVar(&o.who.mfa, "account-mfa", "", "")
+	flags.BoolVar(&o.who.keep, "save-account-password", false, "")
+	flags.IntVar(&o.workers, "upload-workers", 4, "")
+	if o.paths, err = parse(flags, args); err != nil {
+		return o, err
+	}
+	o.title, o.message, o.from = strings.TrimSpace(o.title), strings.TrimSpace(o.message), strings.TrimSpace(o.from)
+	flags.Visit(func(f *flag.Flag) {
+		o.account = o.account || strings.Contains(f.Name, "account-") // even if it is empty
+	})
+	longest := 90 // days that the link of a guest lives
+	if o.account {
+		longest = 3650 // only the server knows
+	}
+	switch {
+	case len(o.paths) == 0:
+		err = errors.New("upload requires at least one file")
+	case max(len(o.title), len(o.from)) > maxShort || len(o.message) > maxMessage:
+		err = fmt.Errorf("--title and --from can have %d bytes at most, --message %d", maxShort, maxMessage)
+	case !slices.Contains([]int{0, 7, 30, 90}, o.expire):
+		err = errors.New("--expire must be one of 0, 7, 30, or 90")
+	case o.workers < 1 || o.workers > connections:
+		err = fmt.Errorf("--upload-workers must be between 1 and %d", connections)
+	case o.at != 0 && len(o.to) == 0:
+		err = errors.New("--send-at requires at least one --to recipient")
+	case o.at > time.Now().AddDate(0, 0, cmp.Or(o.expire, longest)).Unix():
+		err = fmt.Errorf("--send-at is %s, when the link will have expired", time.Unix(o.at, 0).Format(time.DateOnly))
+	}
+	return o, err
+}
+
+// begin creates the transfer. If the server no longer knows the saved session of an
+// account, it logs in again.
+func (o *options) begin(ctx context.Context, top *item) (*transfer, error) {
+	for fresh := false; ; fresh = true {
+		var sid string
+		var err error
+		if o.account {
+			sid, err = o.who.session(ctx, fresh)
+		} else {
+			sid, err = guestSession(ctx)
+		}
 		if err != nil {
 			return nil, err
 		}
-		rootName := filepath.Base(absolute)
-		if rootName == "." || rootName == string(filepath.Separator) || rootName == "" {
-			return nil, fmt.Errorf("cannot upload filesystem root %q", input)
+		t := &transfer{api: newClient(ctx, transferAPI, "&sid="+url.QueryEscape(sid), 1), workers: o.workers, top: top}
+		if err = t.create(ctx, o.title); codeOf(err) != codeBadSession || !o.account || fresh {
+			return t, err
 		}
-		err = filepath.WalkDir(clean, func(path string, d os.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
+		screen.say("Saved account session was rejected; refreshing MEGA login...")
+	}
+}
+
+// apply sends the settings of a transfer. The server would take them after the files, too,
+// but if it refuses one, that should not cost an upload.
+func (o *options) apply(ctx context.Context, t *transfer) (err error) {
+	command := map[string]any{"a": "xm", "xh": t.xh, "t": encode64([]byte(o.title))}
+	if o.message != "" {
+		command["m"] = encode64([]byte(o.message))
+	}
+	if o.from != "" {
+		command["se"] = o.from
+	}
+	if o.expire > 0 {
+		command["e"] = o.expire * 86400
+	}
+	if o.password != "" {
+		if command["pw"], err = passwordToken(t.xh, o.password); err != nil {
+			return err
+		}
+	}
+	return t.api.do(ctx, command, nil)
+}
+
+var addressPattern = regexp.MustCompile(`^[^@]+@[^@]+$`)
+
+// mailTo reads the value of --to, a list of e-mail addresses. The server checks them too,
+// but only when everything is uploaded.
+func (o *options) mailTo(list string) error {
+	addresses := strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ';' || unicode.IsSpace(r) })
+	for _, address := range addresses {
+		if !addressPattern.MatchString(address) || len(address) > maxShort {
+			return fmt.Errorf("%q is not an e-mail address", address)
+		}
+		if !slices.Contains(o.to, address) {
+			o.to = append(o.to, address)
+		}
+	}
+	if len(addresses) == 0 {
+		return errors.New("there is no address in it")
+	}
+	return nil
+}
+
+// sendAt reads the value of --send-at.
+func (o *options) sendAt(text string) (err error) {
+	text = strings.TrimSpace(text)
+	if o.at, err = strconv.ParseInt(text, 10, 64); err != nil {
+		when, err := time.Parse(time.RFC3339, text)
+		if err != nil {
+			return errors.New("it must be Unix seconds or RFC3339, such as 2030-01-31T09:00:00Z")
+		}
+		o.at = when.Unix()
+	}
+	if o.at <= time.Now().Unix() {
+		return errors.New("it must be in the future")
+	}
+	return nil
+}
+
+// item is a file or folder to upload.
+type item struct {
+	source, rel string // its path here, and in the transfer
+	parent      *item
+	dir         bool
+	size        int64
+	node        string        // its handle, once it is there
+	ready       chan struct{} // closes then
+}
+
+// collect lists what to upload, every folder before its contents.
+func collect(ctx context.Context, paths []string, top *item) (items []*item, err error) {
+	seen := map[string]*item{".": top}
+	for _, p := range paths {
+		if p == "" {
+			return nil, errors.New("one of the paths to upload is empty")
+		}
+		source, err := exactPath(p)
+		if err != nil {
+			return nil, err
+		}
+		if filepath.Dir(source) == source {
+			return nil, fmt.Errorf("cannot upload a whole file system: %s", p)
+		}
+		err = filepath.WalkDir(source, func(name string, d fs.DirEntry, err error) error {
+			var info fs.FileInfo
+			if err == nil {
+				info, err = d.Info()
 			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			inside, err := filepath.Rel(clean, path)
-			if err != nil {
-				return err
-			}
-			rel := filepath.ToSlash(filepath.Join(rootName, inside))
-			if inside == "." {
-				rel = filepath.ToSlash(rootName)
-			}
-			if seen[rel] {
-				return fmt.Errorf("duplicate upload path %q", rel)
-			}
-			seen[rel] = true
+			shown := filepath.Join(p, name[len(source):])
+			rel, _ := filepath.Rel(filepath.Dir(source), name)
+			rel = filepath.ToSlash(rel)
 			switch {
-			case d.IsDir():
-				items = append(items, uploadItem{Source: path, Rel: rel, IsDir: true})
-			case info.Mode().IsRegular():
-				items = append(items, uploadItem{Source: path, Rel: rel, Size: info.Size()})
-			default:
-				return fmt.Errorf("special file is not supported: %s", path)
+			case ctx.Err() != nil:
+				return context.Cause(ctx)
+			case errors.Is(err, fs.ErrNotExist) && name != source: // deleted since its folder was read
+				return nil
+			case err != nil:
+				return fmt.Errorf("%s: %w", shown, reason(err))
+			case seen[rel] != nil:
+				return fmt.Errorf("duplicate upload path %q", rel)
+			case !d.IsDir() && !info.Mode().IsRegular():
+				return fmt.Errorf("special file is not supported: %s", shown)
 			}
+			it := &item{source: name, rel: rel, parent: seen[path.Dir(rel)], dir: d.IsDir(), ready: make(chan struct{})}
+			if !it.dir {
+				it.size = info.Size()
+			}
+			seen[rel] = it
+			items = append(items, it)
 			return nil
 		})
 		if err != nil {
@@ -229,412 +278,308 @@ func collectUploadItems(paths []string) ([]uploadItem, error) {
 	return items, nil
 }
 
-func createTransfer(ctx context.Context, api *apiClient, title string) (root, xh string, err error) {
-	key, err := randomWords(4)
-	if err != nil {
-		return "", "", err
-	}
-	attr, err := encryptAttr(map[string]any{"t": time.Now().Unix(), "n": title}, key)
-	if err != nil {
-		return "", "", err
-	}
-	var res [][]string
-	err = api.callOnce(ctx, []map[string]any{{"a": "xn", "at": attr, "k": b64Encode(wordsToBytes(key))}}, nil, &res)
-	if err != nil {
-		return "", "", err
-	}
-	if len(res) != 1 || len(res[0]) != 2 {
-		return "", "", fmt.Errorf("unexpected xn response: %+v", res)
-	}
-	xh, root = res[0][0], res[0][1]
-	return root, xh, nil
-}
-
-func createRemoteFolders(ctx context.Context, api *apiClient, root string, items []uploadItem) (map[string]string, error) {
-	handles := map[string]string{"": root}
-	for _, item := range items {
-		if !item.IsDir {
-			continue
-		}
-		parentRel := pathpkg.Dir(item.Rel)
-		if parentRel == "." {
-			parentRel = ""
-		}
-		parent := handles[parentRel]
-		if parent == "" {
-			return nil, fmt.Errorf("missing remote parent folder for %s", item.Rel)
-		}
-		handle, err := createRemoteFolder(ctx, api, parent, pathpkg.Base(item.Rel))
+// exactPath returns the absolute form of p. Windows drops a dot or space at the end of a
+// name, so that "name." would lead to "name", unless the path begins with a certain prefix.
+func exactPath(p string) (string, error) {
+	p = filepath.Clean(p)
+	if !filepath.IsAbs(p) {
+		dir, err := filepath.Abs(filepath.Dir(p))
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		handles[item.Rel] = handle
-		fmt.Printf("Created folder: %s\n", item.Rel)
+		p = filepath.Join(dir, filepath.Base(p))
 	}
-	return handles, nil
+	if len(filepath.VolumeName(p)) == 2 {
+		return `\\?\` + p, nil
+	}
+	if share, ok := strings.CutPrefix(p, `\\`); ok && share[0] != '?' && share[0] != '.' {
+		return `\\?\UNC\` + share, nil
+	}
+	return p, nil
 }
 
-func createRemoteFolder(ctx context.Context, api *apiClient, parent, name string) (string, error) {
-	key, err := randomWords(4)
-	if err != nil {
-		return "", err
-	}
-	attr, err := encryptAttr(map[string]any{"n": name}, key)
-	if err != nil {
-		return "", err
-	}
-	node := map[string]any{
-		"h": "xxxxxxxx",
-		"t": 1,
-		"a": attr,
-		"k": b64Encode(wordsToBytes(key)),
-	}
-	var xpRes []struct {
-		F []struct {
-			H string `json:"h"`
-		} `json:"f"`
-	}
-	if err := api.callOnce(ctx, []map[string]any{{"a": "xp", "v": 3, "t": parent, "n": []map[string]any{node}}}, nil, &xpRes); err != nil {
-		return "", err
-	}
-	if len(xpRes) != 1 || len(xpRes[0].F) != 1 || xpRes[0].F[0].H == "" {
-		return "", fmt.Errorf("unexpected folder xp response: %+v", xpRes)
-	}
-	return xpRes[0].F[0].H, nil
+// transfer is an upload on its way. Nobody can open its link until it is closed, so
+// until then it can be thrown away.
+type transfer struct {
+	api     *client
+	workers int // parts of a file to send at once
+	top     *item
+	xh      string
+	left    atomic.Int64 // files left out
+	busy    atomic.Int64 // bytes under way to the storage servers
+	window  atomic.Int64 // how many there should be at most, see deliver
+	servers sync.Map     // of *storage
 }
 
-func uploadFile(ctx context.Context, api *apiClient, root, filePath, remoteName, displayPath string, uploadWorkers int) (uploadResult, error) {
-	f, err := os.Open(filePath)
-	if err != nil {
-		return uploadResult{}, err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return uploadResult{}, err
-	}
-	if !st.Mode().IsRegular() {
-		return uploadResult{}, fmt.Errorf("not a regular file: %s", filePath)
-	}
-	size := st.Size()
-
-	var upRes []struct {
-		P string `json:"p"`
-	}
-	if err := api.call(ctx, []map[string]any{{"a": "u", "s": size, "ssl": 2}}, nil, &upRes); err != nil {
-		return uploadResult{}, err
-	}
-	if len(upRes) != 1 || upRes[0].P == "" {
-		return uploadResult{}, errors.New("unexpected upload URL response")
-	}
-
-	ukey, err := randomWords(6)
-	if err != nil {
-		return uploadResult{}, err
-	}
-	chunks := getChunkSizes(size)
-	if len(chunks) == 0 {
-		// An empty file still has to POST one zero-length chunk to get a completion
-		// handle back; its MAC is dropped below so the key matches MEGA's.
-		chunks = []chunkSize{{position: 0, size: 0}}
-	}
-	fmt.Printf("Uploading %s (%d bytes)\n", displayPath, size)
-	completion, macs, err := uploadChunks(ctx, f, upRes[0].P, ukey, chunks, size, uploadWorkers, postUploadChunk)
-	if err != nil {
-		return uploadResult{}, err
-	}
-	afterUpload, err := f.Stat()
-	if err != nil {
-		return uploadResult{}, err
-	}
-	if afterUpload.Size() != st.Size() || !afterUpload.ModTime().Equal(st.ModTime()) {
-		return uploadResult{}, fmt.Errorf("source file changed during upload: %s", filePath)
-	}
-	fmt.Println()
-	if completion == "" {
-		return uploadResult{}, errors.New("upload server did not return a completion handle")
-	}
-
-	if size == 0 {
-		// MEGA condenses no chunk MACs at all for an empty file, giving meta-MAC [0, 0].
-		macs = nil
-	}
-	fileKey, err := buildFileKey(ukey, macs)
-	if err != nil {
-		return uploadResult{}, err
-	}
-	attr, err := encryptAttr(map[string]any{"n": remoteName}, fileKey)
-	if err != nil {
-		return uploadResult{}, err
-	}
-	node := map[string]any{
-		"t": 0,
-		"h": completion,
-		"a": attr,
-		"k": b64Encode(wordsToBytes(fileKey)),
-	}
-	var xpRes []struct {
-		F []struct {
-			H string `json:"h"`
-		} `json:"f"`
-	}
-	if err := api.callOnce(ctx, []map[string]any{{"a": "xp", "v": 3, "t": root, "n": []map[string]any{node}}}, nil, &xpRes); err != nil {
-		return uploadResult{}, err
-	}
-	if len(xpRes) != 1 || len(xpRes[0].F) != 1 {
-		return uploadResult{}, fmt.Errorf("unexpected xp response: %+v", xpRes)
-	}
-	return uploadResult{Handle: xpRes[0].F[0].H, Name: remoteName, Path: displayPath, Size: size}, nil
+// storage is what an upload knows about one of the storage servers.
+type storage struct {
+	taken  atomic.Int64 // bytes
+	failed atomic.Int64 // requests in a row
 }
 
-type uploadChunkPoster func(ctx context.Context, uploadURL string, offset int64, data []byte) ([]byte, error)
-
-type uploadChunkResult struct {
-	index int
-	size  int
-	body  []byte
-	mac   [aes.BlockSize]byte
-	err   error
+// storage returns what is known about the server of an upload URL.
+func (t *transfer) storage(url string) *storage {
+	s, _ := t.servers.LoadOrStore(path.Dir(url), new(storage))
+	return s.(*storage)
 }
 
-type chunkWorkerBuffers struct {
-	plain      []byte
-	enc        []byte
-	macScratch [4096]byte
+func (t *transfer) create(ctx context.Context, title string) error {
+	key := randomBytes(16)
+	attributes := map[string]any{"t": time.Now().Unix(), "n": title}
+	var answer []string
+	err := t.api.do(ctx, map[string]any{"a": "xn", "at": sealAttributes(attributes, key), "k": encode64(key)}, &answer)
+	if err == nil && len(answer) != 2 {
+		err = errors.New("the server did not say where it put the transfer")
+	}
+	if err == nil {
+		t.xh, t.top.node = answer[0], answer[1]
+		close(t.top.ready)
+	}
+	return err
 }
 
-func newChunkWorkerBuffers(maxSize int) *chunkWorkerBuffers {
-	return &chunkWorkerBuffers{
-		plain: make([]byte, maxSize),
-		enc:   make([]byte, maxSize),
-	}
+// finish closes the transfer or deletes it. It takes neither the context of the upload,
+// because Ctrl-C must not stop this step, nor its client, which may be stuck.
+func (t *transfer) finish(command string, limit time.Duration) error {
+	ctx, stop := context.WithTimeout(context.Background(), limit)
+	defer stop()
+	return newClient(ctx, t.api.host, t.api.query, 1).do(ctx, map[string]any{"a": command, "xh": t.xh}, nil)
 }
 
-func uploadChunks(parent context.Context, r io.ReaderAt, uploadURL string, ukey []uint32, chunks []chunkSize, total int64, workers int, poster uploadChunkPoster) (string, [][]byte, error) {
-	if len(chunks) == 0 {
-		return "", nil, nil
+// mail has the link mailed to some addresses, once the transfer is closed. If that does
+// not work, it is no reason to throw the upload away.
+func (t *transfer) mail(ctx context.Context, to []string, at int64) (queued, problems []string) {
+	if left := t.left.Load(); left > 0 {
+		text := fmt.Sprintf("%d file(s) were left out", left)
+		if to != nil { // a mail cannot be taken back
+			text, to = text+", so nobody was mailed", nil
+		}
+		problems = append(problems, text)
 	}
-	if len(ukey) < 6 {
-		return "", nil, fmt.Errorf("upload key is too short: %d words", len(ukey))
+	var err error
+	began := time.Now()
+	for _, address := range to {
+		if at != 0 && at <= time.Now().Unix() {
+			screen.say("The time given with --send-at has passed, so the mails go out now.")
+			at = 0
+		}
+		send := t.api.do
+		if temporary(err) {
+			send = t.api.once // the address before has waited long enough for all
+		}
+		if err == nil || codeOf(err) < 0 && (!temporary(err) || time.Since(began) < 2*patience) { // else it would only happen again
+			err = send(ctx, map[string]any{"a": "xr", "xh": t.xh, "e": address, "s": at}, nil)
+		}
+		if err == nil {
+			queued = append(queued, address)
+		} else {
+			problems = append(problems, fmt.Sprintf("%s gets no mail: %v", address, err))
+		}
 	}
-	if workers < 1 {
-		workers = 1
+	return queued, problems
+}
+
+// fill uploads all items. A file that cannot be read is left out, because a log in use
+// must not cost the user everything else.
+func (t *transfer) fill(ctx context.Context, items []*item) error {
+	total, files := int64(0), int64(0)
+	for _, it := range items {
+		total += it.size
+		if !it.dir {
+			files++
+		}
 	}
-	block, err := aes.NewCipher(wordsToBytes(ukey[:4]))
+	screen.begin(total)
+	room := filesAtOnce
+	if t.workers == 1 {
+		room = 1 // strictly one after another
+	}
+	err := each(ctx, len(items), room, func(i int) int { return weight(items[i].size) }, func(ctx context.Context, i int) error {
+		it := items[i]
+		err := t.put(ctx, it)
+		if err == nil {
+			return nil
+		}
+		err = fmt.Errorf("%s: %w", it.rel, reason(err))
+		if r := (remoteError{}); errors.As(err, &r) || ctx.Err() != nil {
+			return err
+		}
+		t.left.Add(1)
+		screen.warn("Left out: %v", err)
+		return nil
+	})
+	if err == nil && files > 0 && t.left.Load() == files {
+		err = errors.New("no file could be uploaded")
+	}
+	return err
+}
+
+// put uploads one file or folder and adds it to its folder.
+func (t *transfer) put(ctx context.Context, it *item) error {
+	kind, handle, key := 1, "xxxxxxxx", randomBytes(16)
+	if !it.dir {
+		var err error
+		if handle, key, err = t.send(ctx, it); err != nil {
+			return err
+		}
+		kind = 0
+	}
+	select {
+	case <-it.parent.ready:
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+	node := map[string]any{"t": kind, "h": handle, "k": encode64(key),
+		"a": sealAttributes(map[string]any{"n": path.Base(it.rel)}, key)}
+	var answer struct{ F []struct{ H string } }
+	err := t.api.do(ctx, map[string]any{"a": "xp", "v": 3, "t": it.parent.node, "n": []any{node}}, &answer)
+	if err == nil && (len(answer.F) != 1 || answer.F[0].H == "") {
+		err = remoteError{errors.New("the server did not accept it"), false}
+	}
+	if err != nil {
+		return err
+	}
+	it.node = answer.F[0].H
+	close(it.ready)
+	if !it.dir {
+		screen.say("Uploaded: %s (%d bytes, node %s)", it.rel, it.size, it.node)
+	}
+	return nil
+}
+
+// target asks where to upload a file of that size. If it is told a server that fails time and
+// again, it asks some more and takes the best one.
+func (t *transfer) target(ctx context.Context, size int64) (best string, err error) {
+	for tries := 30; tries > 0 && (best == "" || t.storage(best).failed.Load() > 3); tries-- {
+		var answer struct{ P string }
+		err = t.api.do(ctx, map[string]any{"a": "u", "s": size, "ssl": 2}, &answer)
+		if err == nil && answer.P == "" {
+			err = remoteError{errors.New("the server did not say where to upload"), false}
+		}
+		if err != nil {
+			return "", err
+		}
+		if best == "" || t.storage(answer.P).failed.Load() < t.storage(best).failed.Load() {
+			best = answer.P
+		}
+	}
+	return best, nil
+}
+
+// deliver sends data to a storage server once it is its turn. Only as much should be under way
+// at once as the line carries in 5 seconds, as far as past requests can tell. With more on a
+// slow line, each would take so long that it counts as lost, and a line that breaks now and
+// then would let none of them through. While others get something through, it is worth waiting.
+func (t *transfer) deliver(ctx context.Context, server *storage, url string, data []byte) ([]byte, error) {
+	n, began, before := int64(len(data)), time.Now(), gained.Load()
+	for ; ; time.Sleep(20 * time.Millisecond) {
+		busy := t.busy.Load()
+		if (busy == 0 || busy+n <= t.window.Load()+64<<10) && t.busy.CompareAndSwap(busy, busy+n) {
+			break
+		}
+		if now := gained.Load(); now > before {
+			began, before = time.Now(), now
+		} else if time.Since(began) > patience {
+			return nil, remoteError{errSilent, true}
+		}
+	}
+	defer t.busy.Add(-n)
+	began = time.Now()
+	reply, err := post(ctx, url, data)
+	if temporary(err) {
+		server.failed.Add(1)
+	} else {
+		server.failed.Store(0)
+	}
+	took := time.Since(began)
+	carried := n * 5000 / (1 + took.Milliseconds())
+	if took > 20*time.Second || err == nil && carried > t.window.Load() {
+		t.window.Store(carried)
+	}
+	return reply, err
+}
+
+var errChanged = errors.New("the file changed while it was being uploaded")
+
+// send uploads the contents of a file and returns what is needed to publish it. When
+// the server refuses the upload or the file changes, it starts over with a new URL.
+func (t *transfer) send(ctx context.Context, it *item) (handle string, key []byte, err error) {
+	f, err := os.Open(it.source)
 	if err != nil {
 		return "", nil, err
 	}
-	var macIV [aes.BlockSize]byte
-	putWords(macIV[:], []uint32{ukey[4], ukey[5], ukey[4], ukey[5]})
-
-	maxChunk := 0
-	for _, ch := range chunks {
-		if ch.size > maxChunk {
-			maxChunk = ch.size
+	defer f.Close()
+	for tries := 3; ; tries-- {
+		st, err := f.Stat()
+		if err == nil && !st.Mode().IsRegular() {
+			err = errors.New("it is not a file any more")
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		screen.resize(st.Size() - it.size) // it may have changed since it was counted
+		it.size = st.Size()
+		url, err := t.target(ctx, it.size)
+		if temporary(err) { // that has been tried long enough
+			return "", nil, err
+		}
+		if err == nil {
+			handle, key, err = t.store(ctx, f, st, url)
+		}
+		if tries == 1 || !refused(err) && !errors.Is(err, errChanged) {
+			return handle, key, err
 		}
 	}
+}
 
-	macBacking := make([]byte, len(chunks)*aes.BlockSize)
-	macs := make([][]byte, len(chunks))
-	for i := range macs {
-		macs[i] = macBacking[i*aes.BlockSize : (i+1)*aes.BlockSize]
-	}
-	completion := ""
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-	start := time.Now()
-	var uploaded int64
-	nextPrint := start
-	reportProgress := func(size int) {
-		uploaded += int64(size)
-		if time.Now().After(nextPrint) || uploaded == total {
-			printProgress(uploaded, total, start)
-			nextPrint = time.Now().Add(time.Second)
-		}
-	}
-
-	last := len(chunks) - 1
-	if workers == 1 || last == 0 {
-		bufs := newChunkWorkerBuffers(maxChunk)
-		for index := 0; index <= last; index++ {
-			res := uploadOneChunk(ctx, r, uploadURL, block, ukey, macIV[:], chunks[index], index, bufs, poster)
-			if res.err != nil {
-				return "", nil, fmt.Errorf("upload chunk at offset %d: %w", chunks[res.index].position, res.err)
-			}
-			copy(macs[res.index], res.mac[:])
-			if index == last && len(res.body) > 0 {
-				completion = string(res.body)
-			}
-			reportProgress(res.size)
-		}
-		return completion, macs, nil
-	}
-
-	workerCount := min(workers, last)
-	workerBufs := make([]chunkWorkerBuffers, workerCount)
-	for i := range workerBufs {
-		workerBufs[i].plain = make([]byte, maxChunk)
-		workerBufs[i].enc = make([]byte, maxChunk)
-	}
-	jobs := make(chan int)
-	results := make(chan uploadChunkResult, workerCount)
-	var wg sync.WaitGroup
-	wg.Add(workerCount)
-	for i := 0; i < workerCount; i++ {
-		bufs := &workerBufs[i]
-		go func() {
-			defer wg.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case index, ok := <-jobs:
-					if !ok {
-						return
-					}
-					if ctx.Err() != nil {
-						return
-					}
-					res := uploadOneChunk(ctx, r, uploadURL, block, ukey, macIV[:], chunks[index], index, bufs, poster)
-					if res.err != nil {
-						cancel()
-						results <- res
-						return
-					}
-					select {
-					case results <- res:
-					case <-ctx.Done():
-						return
-					}
-				}
-			}
-		}()
-	}
-	go func() {
-		defer close(jobs)
-		for index := 0; index < last; index++ {
-			select {
-			case jobs <- index:
-			case <-ctx.Done():
-				return
-			}
+// store sends the parts of f to a storage server. They may arrive in any order, and
+// the answer to the last one is a handle for the file.
+func (t *transfer) store(ctx context.Context, f *os.File, st os.FileInfo, url string) (handle string, packed []byte, err error) {
+	var counted atomic.Int64
+	defer func() {
+		if err != nil {
+			screen.add(-counted.Load(), 0)
 		}
 	}()
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
-
-	var firstErr error
-	for res := range results {
-		if res.err != nil {
-			// Prefer the failure that triggered cancel() over the context.Canceled
-			// that every sibling worker reports afterwards.
-			if firstErr == nil || (errors.Is(firstErr, context.Canceled) && !errors.Is(res.err, context.Canceled)) {
-				firstErr = fmt.Errorf("upload chunk at offset %d: %w", chunks[res.index].position, res.err)
-			}
-			continue
+	key, cuts := newFileKey(randomBytes(16), randomBytes(8)), split(st.Size())
+	macs, server := make([][]byte, len(cuts)-1), t.storage(url)
+	var answer atomic.Value
+	send := func(ctx context.Context, i int) error {
+		off := cuts[i]
+		buf := make([]byte, cuts[i+1]-off)
+		_, err := f.ReadAt(buf, off)
+		if now, statErr := f.Stat(); statErr == nil && (now.Size() != st.Size() || !now.ModTime().Equal(st.ModTime())) {
+			return errChanged
 		}
-		copy(macs[res.index], res.mac[:])
-		reportProgress(res.size)
-	}
-	if firstErr != nil {
-		return "", nil, firstErr
-	}
-
-	res := uploadOneChunk(ctx, r, uploadURL, block, ukey, macIV[:], chunks[last], last, &workerBufs[0], poster)
-	if res.err != nil {
-		return "", nil, fmt.Errorf("upload chunk at offset %d: %w", chunks[res.index].position, res.err)
-	}
-	copy(macs[res.index], res.mac[:])
-	if len(res.body) > 0 {
-		completion = string(res.body)
-	}
-	reportProgress(res.size)
-	return completion, macs, nil
-}
-
-func uploadOneChunk(ctx context.Context, r io.ReaderAt, uploadURL string, block cipher.Block, ukey []uint32, macIV []byte, ch chunkSize, index int, bufs *chunkWorkerBuffers, poster uploadChunkPoster) uploadChunkResult {
-	res := uploadChunkResult{index: index, size: ch.size}
-	plain := bufs.plain[:ch.size]
-	enc := bufs.enc[:ch.size]
-	if ch.size > 0 {
-		if _, err := r.ReadAt(plain, ch.position); err != nil {
-			res.err = err
-			return res
-		}
-	}
-	res.mac = encryptChunkInto(block, ukey, macIV, plain, enc, bufs.macScratch[:], ch.position)
-	body, err := poster(ctx, uploadURL, ch.position, enc)
-	if err != nil {
-		res.err = err
-		return res
-	}
-	res.body = body
-	return res
-}
-
-type transferOptions struct {
-	Title    string
-	Message  string
-	From     string
-	Password string
-	Expire   int
-}
-
-func setTransferOptions(ctx context.Context, api *apiClient, xh string, opt transferOptions) error {
-	req := map[string]any{"a": "xm", "xh": xh}
-	if opt.Title != "" {
-		req["t"] = b64Encode([]byte(opt.Title))
-	}
-	if opt.Message != "" {
-		req["m"] = b64Encode([]byte(opt.Message))
-	}
-	if opt.From != "" {
-		req["se"] = opt.From
-	}
-	if opt.Password != "" {
-		token, err := deriveTransferPassword(xh, opt.Password)
 		if err != nil {
 			return err
 		}
-		req["pw"] = token
-	}
-	if opt.Expire > 0 {
-		req["e"] = opt.Expire * 86400
-	}
-	var res []json.RawMessage
-	if err := api.call(ctx, []map[string]any{req}, nil, &res); err != nil {
+		macs[i] = key.macs(buf, off)
+		key.crypt(buf, off)
+		err = retry(ctx, patience, &server.taken, func() (bool, error) {
+			reply, err := t.deliver(ctx, server, url+"/"+strconv.FormatInt(off, 10), buf)
+			if _, bad := decode64(string(reply)); err == nil && bad != nil {
+				err = remoteError{errors.New("unexpected reply from the upload server"), true}
+			}
+			if err == nil && len(reply) > 0 {
+				answer.Store(string(reply))
+			}
+			return false, err
+		})
+		if err == nil {
+			server.taken.Add(int64(len(buf)))
+			gained.Add(int64(len(buf)))
+			counted.Add(int64(len(buf)))
+			screen.add(int64(len(buf)), int64(len(buf)))
+		}
 		return err
 	}
-	if len(res) != 1 || string(res[0]) != "0" {
-		return fmt.Errorf("xm failed: %s", rawList(res))
+	if err = each(ctx, len(macs), t.workers, one, send); err != nil {
+		return "", nil, err
 	}
-	return nil
-}
-
-func setTransferRecipient(ctx context.Context, api *apiClient, xh, email string, schedule int64) error {
-	if schedule < 0 {
-		schedule = 0
+	handle, ok := answer.Load().(string)
+	if !ok {
+		return "", nil, remoteError{errors.New("the upload server did not return a completion handle"), false}
 	}
-	req := map[string]any{"a": "xr", "xh": xh, "e": email, "s": schedule}
-	var res []json.RawMessage
-	if err := api.call(ctx, []map[string]any{req}, nil, &res); err != nil {
-		return err
-	}
-	if len(res) != 1 {
-		return fmt.Errorf("xr failed for %s: %s", email, rawList(res))
-	}
-	return nil
-}
-
-func closeTransfer(ctx context.Context, api *apiClient, xh string) error {
-	var res []json.RawMessage
-	if err := api.call(ctx, []map[string]any{{"a": "xc", "xh": xh}}, nil, &res); err != nil {
-		return err
-	}
-	if len(res) != 1 || string(res[0]) != "0" {
-		return fmt.Errorf("xc failed: %s", rawList(res))
-	}
-	return nil
+	return handle, key.pack(bytes.Join(macs, nil)), nil
 }
